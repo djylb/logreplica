@@ -43,7 +43,7 @@ func TestRestartFromDurableCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = root.Close() }()
-	log := NewLog(3, 0, BytesCodec{})
+	log := NewLog(BytesCodec{}, LogConfig{Last: 3, Budget: 0})
 	snapshots := 0
 	src := NewSource(log, func(_ context.Context, w io.Writer) (Position, error) {
 		snapshots++
@@ -101,7 +101,7 @@ func runReplica(t *testing.T, dir string) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	f := NewFollower(s, BytesCodec{}, FollowerConfig{Observe: func(_ Status, err error) {
+	f := NewFollower(s, BytesCodec{}, FollowerConfig{OnStatus: func(_ Status, err error) {
 		if err != nil {
 			cancel()
 		}
@@ -161,8 +161,8 @@ func runConnection(ctx context.Context, t *testing.T, src *Source[string, []byte
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	result, err := src.Handover(ctx, "replica", Handover{LSN: barrier, Epoch: 2, Deadline: time.Second, Token: [16]byte{byte(barrier & 0xff)}})
-	if err != nil || result.Code != 1 {
+	result, err := src.Handover(ctx, "replica", Handover{LSN: barrier, Epoch: 2, Timeout: time.Second, Token: Token{byte(barrier & 0xff)}})
+	if err != nil || result.Outcome != OutcomeRejected {
 		t.Errorf("result %+v: %v", result, err)
 	}
 	// The refusal confirms the barrier without promoting the replica.

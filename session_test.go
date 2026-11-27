@@ -21,7 +21,7 @@ const initialValue = "old"
 
 func TestReplaceRevokeAndStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		src := NewSource(NewLog(3, 0, BytesCodec{}), nil, SourceConfig[string]{})
+		src := NewSource(NewLog(BytesCodec{}, LogConfig{Last: 3, Budget: 0}), nil, SourceConfig[string]{})
 		start := func(check func() error) (net.Conn, <-chan error) {
 			a, b := net.Pipe()
 			done := make(chan error, 1)
@@ -60,10 +60,10 @@ func TestReplaceRevokeAndStop(t *testing.T) {
 }
 func TestSourceAckAndLag(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		log := NewLog(0, 0, BytesCodec{})
+		log := NewLog(BytesCodec{}, LogConfig{Last: 0, Budget: 0})
 		appendRow(t, log, 1, []byte("x"))
 		changes := make(chan bool, 2)
-		src := NewSource(log, nil, SourceConfig[string]{Heartbeat: time.Second, MaxLag: func() time.Duration { return time.Millisecond }, LagChanged: func(_ string, _ time.Duration, b bool) { changes <- b }})
+		src := NewSource(log, nil, SourceConfig[string]{Heartbeat: time.Second, MaxLag: func() time.Duration { return time.Millisecond }, OnLag: func(_ string, _ time.Duration, b bool) { changes <- b }})
 		a, b := net.Pipe()
 		defer func() { _ = b.Close() }()
 		done := make(chan error, 1)
@@ -96,7 +96,7 @@ func TestSourceAckAndLag(t *testing.T) {
 }
 func TestSnapshotAckAndStall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		src := NewSource(NewLog(4, 0, BytesCodec{}), func(_ context.Context, w io.Writer) (Position, error) {
+		src := NewSource(NewLog(BytesCodec{}, LogConfig{Last: 4, Budget: 0}), func(_ context.Context, w io.Writer) (Position, error) {
 			_, err := io.WriteString(w, "image")
 			return Position{4, 1}, err
 		}, SourceConfig[int]{WriteTimeout: time.Second})
@@ -105,7 +105,7 @@ func TestSnapshotAckAndStall(t *testing.T) {
 		defer func() { _ = b.Close() }()
 		done := make(chan error, 1)
 		go func() {
-			done <- src.Serve(t.Context(), 1, Subscription{ReadWriteCloser: a, WriteStalled: func() { close(reset) }})
+			done <- src.Serve(t.Context(), 1, Subscription{ReadWriteCloser: a, OnWriteStalled: func() { close(reset) }})
 		}()
 		r := bufio.NewReader(b)
 		for _, want := range []byte{snapHead, snapData, snapEnd} {
@@ -133,14 +133,14 @@ func TestSnapshotAckAndStall(t *testing.T) {
 }
 func TestHandoverBarrier(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		log := NewLog(0, 0, BytesCodec{})
+		log := NewLog(BytesCodec{}, LogConfig{Last: 0, Budget: 0})
 		src := NewSource(log, nil, SourceConfig[int]{})
 		a, b := net.Pipe()
 		defer func() { _ = b.Close() }()
 		done := make(chan error, 1)
 		go func() { done <- src.Serve(t.Context(), 7, Subscription{ReadWriteCloser: a, From: 1}) }()
 		synctest.Wait()
-		h := Handover{LSN: 1, Epoch: 2, Deadline: time.Second, Token: [16]byte{42}}
+		h := Handover{LSN: 1, Epoch: 2, Timeout: time.Second, Token: Token{42}}
 		type outcome struct {
 			Result
 			err error
@@ -188,7 +188,7 @@ func TestHandoverBarrier(t *testing.T) {
 }
 func TestFollowerRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{RetryMin: time.Second, RetryMax: 2 * time.Second, SchemaRetry: time.Minute, Jitter: func(n int64) int64 { return n / 2 }})
+		f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{RetryMin: time.Second, RetryMax: 2 * time.Second, SchemaRetry: time.Minute, Jitter: func(d time.Duration) time.Duration { return d / 2 }})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		tries := make(chan time.Time, 5)
@@ -214,7 +214,7 @@ func TestFollowerRetry(t *testing.T) {
 			last = at
 		}
 		synctest.Wait()
-		if f.Status().State != PausedSchema {
+		if f.Status().State != StatePausedSchema {
 			t.Fatal(f.Status())
 		}
 		if _, err := f.Run(ctx, nil); !errors.Is(err, ErrBusy) {
@@ -225,14 +225,14 @@ func TestFollowerRetry(t *testing.T) {
 			t.Fatal("kick delayed")
 		}
 		cancel()
-		if !errors.Is(<-done, context.Canceled) || f.Status().State != Stopped {
+		if !errors.Is(<-done, context.Canceled) || f.Status().State != StateStopped {
 			t.Fatal(f.Status())
 		}
 	})
 }
 func TestLostPromotionResult(t *testing.T) {
-	token := [16]byte{3}
-	h := Handover{LSN: 0, Epoch: 7, Deadline: time.Second, Token: token}
+	token := Token{3}
+	h := Handover{LSN: 0, Epoch: 7, Timeout: time.Second, Token: token}
 	calls := 0
 	f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{Promote: func(context.Context, Handover) (uint64, error) { calls++; return 7, nil }})
 	data := frame(t, handoverFrame, h.Append(nil))
@@ -251,23 +251,23 @@ type errorWriter struct{}
 
 func (errorWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 func TestAbortAcrossReconnect(t *testing.T) {
-	token := [16]byte{5}
-	h := Handover{LSN: 0, Epoch: 7, Deadline: time.Second, Token: token}
+	token := Token{5}
+	h := Handover{LSN: 0, Epoch: 7, Timeout: time.Second, Token: token}
 	f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{Promote: func(context.Context, Handover) (uint64, error) { t.Fatal("void token promoted"); return 0, nil }})
 	for _, tc := range []struct {
 		b    []byte
-		code uint32
+		code Outcome
 		k    byte
 	}{{token[:], 4, abortFrame}, {h.Append(nil), 1, handoverFrame}} {
 		reply, err := input(t, f, frame(t, tc.k, tc.b))
-		if !errors.Is(err, io.EOF) || !bytes.Equal(reply, frame(t, resultFrame, Result{Token: token, Code: tc.code}.Append(nil))) {
+		if !errors.Is(err, io.EOF) || !bytes.Equal(reply, frame(t, resultFrame, Result{Token: token, Outcome: tc.code}.Append(nil))) {
 			t.Fatal(reply, err)
 		}
 	}
 }
 func TestOversizedRowUsesSnapshot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		log := NewLog(1, 0, BytesCodec{})
+		log := NewLog(BytesCodec{}, LogConfig{Last: 1, Budget: 0})
 		appendRow(t, log, 2, []byte("large"))
 		src := NewSource(log, func(_ context.Context, w io.Writer) (Position, error) {
 			p := Position{2, 0}
@@ -349,7 +349,7 @@ func TestRetryUnrepresentableRecordWithSnapshot(t *testing.T) {
 }
 
 func TestPinLossAbortsStreamingImport(t *testing.T) {
-	log := NewLog(1, 33, BytesCodec{})
+	log := NewLog(BytesCodec{}, LogConfig{Last: 1, Budget: 33})
 	src := NewSource(log, func(_ context.Context, w io.Writer) (Position, error) {
 		if _, err := w.Write(make([]byte, 2*snapChunk)); err != nil {
 			return Position{}, err
@@ -391,8 +391,8 @@ func TestBadFrameLengthDoesNotWaitForBody(t *testing.T) {
 
 func TestDurableTokenClaim(t *testing.T) {
 	var claimed bool
-	cfg := FollowerConfig{ClaimToken: func(context.Context, [16]byte) (bool, error) { fresh := !claimed; claimed = true; return fresh, nil }, Promote: func(context.Context, Handover) (uint64, error) { t.Fatal("reused token"); return 0, nil }}
-	h := Handover{Epoch: 2, Deadline: time.Second, Token: [16]byte{5}}
+	cfg := FollowerConfig{ClaimToken: func(context.Context, Token) (bool, error) { fresh := !claimed; claimed = true; return fresh, nil }, Promote: func(context.Context, Handover) (uint64, error) { t.Fatal("reused token"); return 0, nil }}
+	h := Handover{Epoch: 2, Timeout: time.Second, Token: Token{5}}
 	one := NewFollower(new(testSink), BytesCodec{}, cfg)
 	reply, err := input(t, one, frame(t, abortFrame, h.Token[:]))
 	if !errors.Is(err, io.EOF) || len(reply) == 0 {
@@ -401,10 +401,10 @@ func TestDurableTokenClaim(t *testing.T) {
 	// A newly constructed follower uses the same durable claim.
 	two := NewFollower(new(testSink), BytesCodec{}, cfg)
 	reply, err = input(t, two, frame(t, handoverFrame, h.Append(nil)))
-	if !errors.Is(err, io.EOF) || !bytes.Equal(reply, frame(t, resultFrame, Result{Token: h.Token, Code: 1}.Append(nil))) {
+	if !errors.Is(err, io.EOF) || !bytes.Equal(reply, frame(t, resultFrame, Result{Token: h.Token, Outcome: OutcomeRejected}.Append(nil))) {
 		t.Fatal(reply, err)
 	}
-	cfg.ClaimToken = func(context.Context, [16]byte) (bool, error) { return false, io.ErrClosedPipe }
+	cfg.ClaimToken = func(context.Context, Token) (bool, error) { return false, io.ErrClosedPipe }
 	three := NewFollower(new(testSink), BytesCodec{}, cfg)
 	reply, err = input(t, three, frame(t, abortFrame, h.Token[:]))
 	if !errors.Is(err, io.ErrClosedPipe) || len(reply) != 0 {

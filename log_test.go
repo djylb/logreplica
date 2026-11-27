@@ -20,7 +20,7 @@ func TestSnapshotPin(t *testing.T) {
 	for _, count := range []int{1, 2, 3} {
 		t.Run(strconv.Itoa(count), func(t *testing.T) {
 			// One empty encoded row costs one byte plus the transaction header.
-			l := NewLog(10, 33, BytesCodec{})
+			l := NewLog(BytesCodec{}, LogConfig{Last: 10, Budget: 33})
 			p, c, err := l.Snapshot(t.Context(), io.Discard, func(context.Context, io.Writer) (Position, error) {
 				for i := range count {
 					appendRow(t, l, 11+uint64(i), nil)
@@ -46,7 +46,7 @@ func TestSnapshotPin(t *testing.T) {
 	}
 }
 func TestLogLifecycle(t *testing.T) {
-	l := NewLog(7, 64, BytesCodec{})
+	l := NewLog(BytesCodec{}, LogConfig{Last: 7, Budget: 64})
 	c, err := l.Subscribe(7)
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +87,7 @@ func TestLogLifecycle(t *testing.T) {
 	if !errors.Is(<-done, ErrClosed) || !errors.Is(l.Append(Record[[]byte]{LSN: 10}), ErrClosed) {
 		t.Fatal("close")
 	}
-	l = NewLog(math.MaxUint64, 0, BytesCodec{})
+	l = NewLog(BytesCodec{}, LogConfig{Last: math.MaxUint64, Budget: 0})
 	c, err = l.Subscribe(math.MaxUint64)
 	if err != nil {
 		t.Fatal(err)
@@ -97,7 +97,7 @@ func TestLogLifecycle(t *testing.T) {
 	}
 }
 func TestSnapshotFailureReleasesPin(t *testing.T) {
-	l := NewLog(0, 33, BytesCodec{})
+	l := NewLog(BytesCodec{}, LogConfig{Last: 0, Budget: 33})
 	_, c, err := l.Snapshot(t.Context(), io.Discard, func(context.Context, io.Writer) (Position, error) { return Position{}, io.ErrShortWrite })
 	if c != nil || !errors.Is(err, io.ErrShortWrite) {
 		t.Fatal(c, err)

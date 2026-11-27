@@ -21,6 +21,7 @@ var (
 	ErrTooLarge     = errors.New("logreplica: size limit exceeded")
 	ErrBusy         = errors.New("logreplica: operation in progress")
 	ErrDisconnected = errors.New("logreplica: peer disconnected, outcome unknown")
+	ErrInvalid      = errors.New("logreplica: invalid argument")
 )
 
 // Position describes the same committed view as the image bytes.
@@ -32,9 +33,11 @@ type Position struct {
 // Record contains all after-images and the durable cursor update of one commit.
 // Published records and everything reachable through Rows must remain immutable.
 type Record[T any] struct {
-	LSN, Epoch, Rev uint64
-	Schema          uint64
-	Rows            []T
+	LSN    uint64 // commit sequence number, consecutive and nonzero
+	Epoch  uint64 // cluster epoch the commit belongs to
+	Rev    uint64 // host-defined revision carried with the commit
+	Schema uint64 // row schema version
+	Rows   []T
 }
 
 // Codec encodes one self-delimiting row. Size returns its encoded length.
@@ -70,8 +73,18 @@ type pin struct {
 	broken bool
 }
 
-// NewLog starts after last. A nonpositive budget selects 64 MiB.
-func NewLog[T any](last uint64, budget int64, codec Codec[T]) *Log[T] {
+// LogConfig configures a Log.
+type LogConfig struct {
+	// Last is the newest durable LSN; the first Append must be Last+1.
+	Last uint64
+	// Budget is the retained history in encoded bytes (default 64 MiB for
+	// zero or negative).
+	Budget int64
+}
+
+// NewLog starts after c.Last.
+func NewLog[T any](codec Codec[T], c LogConfig) *Log[T] {
+	last, budget := c.Last, c.Budget
 	if budget <= 0 {
 		budget = defaultBudget
 	}

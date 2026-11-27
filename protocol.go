@@ -201,18 +201,29 @@ func decodePart[T any](b []byte, schema uint64, codec Codec[T], acc *Record[T], 
 	return more == 1, nil
 }
 
-// Handover requests promotion at the exact durable LSN, within Deadline.
+// Token identifies one handover attempt. Both peers treat it as opaque.
+type Token [16]byte
+
+// Handover requests promotion at the exact durable LSN.
 type Handover struct {
-	LSN, Epoch uint64
-	Deadline   time.Duration
-	Token      [16]byte
+	// LSN is the barrier: the follower promotes only when its durable
+	// position equals it.
+	LSN uint64
+	// Epoch is the intended promotion epoch passed to Promote.
+	Epoch uint64
+	// Timeout bounds Promote on the follower. It is sent in whole
+	// milliseconds and must be at least one millisecond.
+	Timeout time.Duration
+	Token   Token
 }
 
-// Append encodes a handover for a protocol peer.
+// Append appends the encoded handover body for a protocol peer.
 func (h Handover) Append(b []byte) []byte {
-	return append(numbers(b, h.LSN, h.Epoch, uint64(max(0, h.Deadline.Milliseconds()))), h.Token[:]...)
+	return append(numbers(b, h.LSN, h.Epoch, uint64(max(0, h.Timeout.Milliseconds()))), h.Token[:]...)
 }
-func parseHandover(b []byte) (Handover, error) {
+
+// ParseHandover decodes one complete handover body.
+func ParseHandover(b []byte) (Handover, error) {
 	var h Handover
 	var ms uint64
 	if len(b) < len(h.Token) {
@@ -222,36 +233,78 @@ func parseHandover(b []byte) (Handover, error) {
 	if err := fields(b[:i], &h.LSN, &h.Epoch, &ms); err != nil || ms == 0 || ms > uint64(math.MaxInt64/time.Millisecond) {
 		return h, ErrMalformed
 	}
-	h.Deadline = time.Duration(ms) * time.Millisecond
+	h.Timeout = time.Duration(ms) * time.Millisecond
 	copy(h.Token[:], b[i:])
 	return h, nil
 }
 
-// Result carries the host's numeric outcome. Code zero means committed.
+// Outcome is the fixed protocol result of a handover or abort.
+type Outcome uint32
+
+// Handover outcomes. The numeric values are part of the protocol.
+const (
+	OutcomeCommitted Outcome = 0 // promoted; Result.NewEpoch is the new epoch
+	OutcomeRejected  Outcome = 1 // token reused, or the follower does not promote
+	OutcomeBehind    Outcome = 2 // the follower's position differs from the barrier
+	OutcomeFailed    Outcome = 3 // Promote failed or returned epoch zero
+	OutcomeCancelled Outcome = 4 // the attempt was voided by AbortHandover
+)
+
+// Errors reported by Outcome.Err.
+var (
+	ErrRejected  = errors.New("logreplica: handover rejected")
+	ErrBehind    = errors.New("logreplica: follower not at the handover LSN")
+	ErrFailed    = errors.New("logreplica: promotion failed")
+	ErrCancelled = errors.New("logreplica: handover cancelled")
+)
+
+// Err returns nil for OutcomeCommitted and the matching sentinel otherwise.
+func (o Outcome) Err() error {
+	switch o {
+	case OutcomeCommitted:
+		return nil
+	case OutcomeRejected:
+		return ErrRejected
+	case OutcomeBehind:
+		return ErrBehind
+	case OutcomeFailed:
+		return ErrFailed
+	case OutcomeCancelled:
+		return ErrCancelled
+	default:
+		return ErrMalformed
+	}
+}
+
+// Result is the follower's answer to a handover or abort.
 type Result struct {
-	Token    [16]byte
-	Code     uint32
-	NewEpoch uint64
+	Token    Token
+	Outcome  Outcome
+	NewEpoch uint64 // nonzero exactly when Outcome is OutcomeCommitted
 }
 
-// Append encodes the handover outcome.
-func (h Result) Append(b []byte) []byte {
-	return numbers(append(b, h.Token[:]...), uint64(h.Code), h.NewEpoch)
+// Append appends the encoded result body for a protocol peer.
+func (r Result) Append(b []byte) []byte {
+	return numbers(append(b, r.Token[:]...), uint64(r.Outcome), r.NewEpoch)
 }
 
-// ParseResult decodes one complete handover outcome.
+// ParseResult decodes one complete result body. Unknown outcomes and a
+// committed result without an epoch are malformed.
 func ParseResult(b []byte) (Result, error) {
-	var h Result
+	var r Result
 	var code uint64
-	if len(b) < len(h.Token) {
-		return h, ErrMalformed
+	if len(b) < len(r.Token) {
+		return r, ErrMalformed
 	}
-	copy(h.Token[:], b[:16])
-	if err := fields(b[16:], &code, &h.NewEpoch); err != nil || code > math.MaxUint32 {
-		return h, ErrMalformed
+	copy(r.Token[:], b[:len(r.Token)])
+	if err := fields(b[len(r.Token):], &code, &r.NewEpoch); err != nil || code > uint64(OutcomeCancelled) {
+		return r, ErrMalformed
 	}
-	h.Code = uint32(code)
-	return h, nil
+	r.Outcome = Outcome(code)
+	if (r.Outcome == OutcomeCommitted) != (r.NewEpoch != 0) {
+		return r, ErrMalformed
+	}
+	return r, nil
 }
 
 // bufferedFrame keeps batching from waiting on a partial frame or delaying

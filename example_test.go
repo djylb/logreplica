@@ -13,7 +13,7 @@ import (
 )
 
 func ExampleLog() {
-	log := logreplica.NewLog(0, 4096, logreplica.BytesCodec{})
+	log := logreplica.NewLog(logreplica.BytesCodec{}, logreplica.LogConfig{Budget: 4096})
 	defer log.Close()
 	if err := log.Append(logreplica.Record[[]byte]{LSN: 1, Rows: [][]byte{[]byte("blue")}}); err != nil {
 		panic(err)
@@ -68,7 +68,7 @@ func (c *counter) Apply(_ context.Context, recs []logreplica.Record[[]byte]) err
 func Example() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	log := logreplica.NewLog(1, 0, logreplica.BytesCodec{})
+	log := logreplica.NewLog(logreplica.BytesCodec{}, logreplica.LogConfig{Last: 1})
 	defer log.Close()
 	source := logreplica.NewSource(log, func(_ context.Context, w io.Writer) (logreplica.Position, error) {
 		return logreplica.Position{LSN: 1}, binary.Write(w, binary.BigEndian, [2]uint64{1, 40})
@@ -94,7 +94,7 @@ func Example() {
 	if err := log.Append(logreplica.Record[[]byte]{LSN: 2, Rows: [][]byte{{2}}}); err != nil {
 		panic(err)
 	}
-	_, err := source.Handover(ctx, "backup", logreplica.Handover{LSN: 2, Epoch: 1, Deadline: time.Second, Token: [16]byte{1}})
+	_, err := source.Handover(ctx, "backup", logreplica.Handover{LSN: 2, Epoch: 1, Timeout: time.Second, Token: logreplica.Token{1}})
 	if err != nil {
 		panic(err)
 	}

@@ -34,47 +34,69 @@ type State string
 
 // Follower states.
 const (
-	Idle         State = "idle"
-	Snapshot     State = "snapshot"
-	Streaming    State = "streaming"
-	PausedSchema State = "paused_schema"
-	Stopped      State = "stopped"
+	StateIdle         State = "idle"
+	StateSnapshot     State = "snapshot"
+	StateStreaming    State = "streaming"
+	StatePausedSchema State = "paused_schema"
+	StateStopped      State = "stopped"
 )
 
-// Status is an observation of the follower. LastSeen is Unix seconds, LagMS milliseconds.
+// Status is an observation of the follower.
 type Status struct {
-	State      State  `json:"state"`
-	AppliedLSN uint64 `json:"applied_lsn"`
-	PrimaryLSN uint64 `json:"primary_lsn"`
-	LagMS      int64  `json:"lag_ms"`
-	LastSeen   int64  `json:"last_seen"`
-	Epoch      uint64 `json:"epoch"`
+	// State is the current phase of Run.
+	State State
+	// AppliedLSN and Epoch are the durable position of the sink.
+	AppliedLSN uint64
+	Epoch      uint64
+	// PrimaryLSN is the newest LSN the source reported in its last heartbeat.
+	PrimaryLSN uint64
+	// Lag is the source's age of the oldest unacknowledged write, as of the
+	// last heartbeat.
+	Lag time.Duration
+	// LastSeen is when the source was last heard from; zero means never.
+	LastSeen time.Time
 }
 
-// ResultCodes selects the nonzero outcomes written on the transport.
-// Zero fields select 1 (rejected), 2 (behind), 3 (failed), 4 (cancelled).
-type ResultCodes struct{ Rejected, Behind, Failed, Cancelled uint32 }
-
-// FollowerConfig controls retry and replay. Positive limits override defaults.
-// Observe receives status on heartbeat, retry and stop; err explains a failed attempt.
-// Promote returns only after a durable decision and never stops the transport.
+// FollowerConfig controls retry and replay. Zero or negative durations and
+// limits select the documented defaults.
 type FollowerConfig struct {
+	// Clock drives timers and timestamps; nil selects the system clock.
+	Clock timeshim.Clock
+	// Schema must equal the source's schema; otherwise Run pauses for
+	// SchemaRetry between attempts.
+	Schema uint64
 	// ClaimToken consumes an attempt before processing HANDOVER or ABORT. It
 	// returns true only on first use. To survive process restarts, store the
 	// claim durably before returning. An error ends the stream without a result.
 	// The default remembers tokens for this Follower's lifetime.
-	ClaimToken                      func(ctx context.Context, token [16]byte) (bool, error)
-	AckInterval                     time.Duration // minimum spacing between record ACKs (default 200 ms)
-	Schema                          uint64
-	Clock                           timeshim.Clock
-	MaxRecordBytes                  int64
-	WriteTimeout                    time.Duration // maximum duration of an ACK or result write (default 30 s)
-	Batch                           int
-	RetryMin, RetryMax, SchemaRetry time.Duration
-	Jitter                          func(int64) int64 // uniform in [0,n); defaults to process randomness
-	Observe                         func(Status, error)
-	Promote                         func(context.Context, Handover) (uint64, error)
-	Codes                           ResultCodes
+	ClaimToken func(ctx context.Context, token Token) (bool, error)
+	// Promote commits a promotion at the handover LSN and returns the new
+	// epoch (nonzero). It returns only after a durable decision and must not
+	// stop the transport. Nil rejects every handover.
+	Promote func(ctx context.Context, h Handover) (uint64, error)
+	// OnStatus receives the status on heartbeat, retry and stop; err explains
+	// a failed attempt and is nil otherwise.
+	OnStatus func(st Status, err error)
+	// Jitter returns a uniformly random duration in [0, d]. Nil selects
+	// process randomness.
+	Jitter func(d time.Duration) time.Duration
+	// AckInterval is the minimum spacing between record ACKs (default 200 ms).
+	AckInterval time.Duration
+	// WriteTimeout bounds a single ACK or result write (default 30 s).
+	WriteTimeout time.Duration
+	// RetryMin is the first reconnect delay (default 1 s). It doubles after
+	// each failed attempt and resets after a successful connection.
+	RetryMin time.Duration
+	// RetryMax caps the reconnect delay (default 1 min, at least RetryMin).
+	RetryMax time.Duration
+	// SchemaRetry is the delay after a schema mismatch (default 5 min).
+	SchemaRetry time.Duration
+	// MaxRecordBytes limits the encoded rows of one transaction in bytes
+	// (default 64 MiB).
+	MaxRecordBytes int64
+	// Batch is the maximum number of transactions per Sink.Apply call
+	// (default 100).
+	Batch int
 }
 
 // Follower owns one replica session and its retry schedule.
@@ -116,31 +138,18 @@ func NewFollower[T any](sink Sink[T], codec Codec[T], c FollowerConfig) *Followe
 		c.SchemaRetry = defaultSchemaRetry
 	}
 	if c.Jitter == nil {
-		c.Jitter = rand.Int64N
-	}
-	codes := &c.Codes
-	if codes.Rejected == 0 {
-		codes.Rejected = 1
-	}
-	if codes.Behind == 0 {
-		codes.Behind = 2
-	}
-	if codes.Failed == 0 {
-		codes.Failed = 3
-	}
-	if codes.Cancelled == 0 {
-		codes.Cancelled = 4
+		c.Jitter = func(d time.Duration) time.Duration { return rand.N(d + 1) }
 	}
 	if c.ClaimToken == nil {
-		used := make(map[[16]byte]struct{})
-		c.ClaimToken = func(_ context.Context, t [16]byte) (bool, error) {
+		used := make(map[Token]struct{})
+		c.ClaimToken = func(_ context.Context, t Token) (bool, error) {
 			_, seen := used[t]
 			used[t] = struct{}{}
 			return !seen, nil
 		}
 	}
 	p := sink.Position()
-	return &Follower[T]{sink: sink, codec: codec, c: c, st: Status{State: Idle, AppliedLSN: p.LSN, Epoch: p.Epoch}, kick: make(chan struct{}, 1)}
+	return &Follower[T]{sink: sink, codec: codec, c: c, st: Status{State: StateIdle, AppliedLSN: p.LSN, Epoch: p.Epoch}, kick: make(chan struct{}, 1)}
 }
 
 // Kick wakes a pending retry when connectivity changes.
@@ -155,8 +164,8 @@ func (f *Follower[T]) Kick() {
 func (f *Follower[T]) Status() Status       { f.mu.Lock(); defer f.mu.Unlock(); return f.st }
 func (f *Follower[T]) set(fn func(*Status)) { f.mu.Lock(); fn(&f.st); f.mu.Unlock() }
 func (f *Follower[T]) observe(err error) {
-	if f.c.Observe != nil {
-		f.c.Observe(f.Status(), err)
+	if f.c.OnStatus != nil {
+		f.c.OnStatus(f.Status(), err)
 	}
 }
 
@@ -167,7 +176,7 @@ func (f *Follower[T]) Run(ctx context.Context, open Open) (uint64, error) {
 		return 0, ErrBusy
 	}
 	defer f.running.Store(false)
-	defer func() { f.set(func(s *Status) { s.State = Stopped }); f.observe(nil) }()
+	defer func() { f.set(func(s *Status) { s.State = StateStopped }); f.observe(nil) }()
 	snapshotNeeded := false
 	delay := f.c.RetryMin
 	for f.promoted == 0 && ctx.Err() == nil {
@@ -182,17 +191,17 @@ func (f *Follower[T]) Run(ctx context.Context, open Open) (uint64, error) {
 		wait := delay
 		if errors.Is(err, ErrSchema) {
 			wait = f.c.SchemaRetry
-			f.set(func(s *Status) { s.State = PausedSchema })
+			f.set(func(s *Status) { s.State = StatePausedSchema })
 		} else {
-			span := int64(delay / jitterDivisor)
+			span := delay / jitterDivisor
 			if span > 0 {
-				delta := time.Duration(f.c.Jitter(2*span+1) - span)
+				delta := min(f.c.Jitter(2*span), 2*span) - span
 				if delta < 0 || delay <= math.MaxInt64-delta {
 					wait += delta
 				}
 			}
 			delay += min(delay, f.c.RetryMax-delay)
-			f.set(func(s *Status) { s.State = Idle })
+			f.set(func(s *Status) { s.State = StateIdle })
 		}
 		f.observe(err)
 		tm := timeshim.NewTimer(f.c.Clock, wait)
@@ -225,7 +234,7 @@ func (f *Follower[T]) once(ctx context.Context, open Open, snapshotNeeded bool) 
 	defer closeStream()
 	stop := context.AfterFunc(ctx, closeStream)
 	defer stop()
-	f.set(func(s *Status) { s.State = Streaming; s.LastSeen = f.c.Clock.Now().Unix() })
+	f.set(func(s *Status) { s.State = StateStreaming; s.LastSeen = f.c.Clock.Now() })
 	rd := bufio.NewReader(st)
 	out := checkedWriter{w: st, before: ctx.Err, timer: func() timeshim.Timer { return f.c.Clock.AfterFunc(f.c.WriteTimeout, closeStream) }}
 	acks := &acknowledgements{clock: f.c.Clock, interval: f.c.AckInterval, writer: out, interrupt: closeStream}
@@ -260,7 +269,7 @@ func (r *replay[T]) flush(ctx context.Context) error {
 	r.f.set(func(s *Status) { s.AppliedLSN, s.Epoch = r.pos.LSN, r.pos.Epoch })
 	return r.out.update(r.pos.LSN, false)
 }
-func (r *replay[T]) seen() { r.f.set(func(s *Status) { s.LastSeen = r.f.c.Clock.Now().Unix() }) }
+func (r *replay[T]) seen() { r.f.set(func(s *Status) { s.LastSeen = r.f.c.Clock.Now() }) }
 func (r *replay[T]) read(ctx context.Context) error {
 	for {
 		k, b, err := readFrame(r.rd)
@@ -289,11 +298,14 @@ func (r *replay[T]) read(ctx context.Context) error {
 			}
 		case heartbeat:
 			var high, ms uint64
-			if err := fields(b, &high, &ms); err != nil || ms > math.MaxInt64 {
+			if err := fields(b, &high, &ms); err != nil {
 				return ErrMalformed
 			}
-			lag := int64(ms)
-			r.f.set(func(s *Status) { s.PrimaryLSN, s.LagMS = high, lag })
+			if ms > uint64(math.MaxInt64/time.Millisecond) {
+				return ErrMalformed
+			}
+			lag := time.Duration(ms) * time.Millisecond
+			r.f.set(func(s *Status) { s.PrimaryLSN, s.Lag = high, lag })
 			r.f.observe(nil)
 			if err := r.ack(); err != nil {
 				return err
@@ -313,7 +325,7 @@ func (r *replay[T]) snapshot(ctx context.Context, b []byte) error {
 	if schema != r.f.c.Schema {
 		return ErrSchema
 	}
-	r.f.set(func(s *Status) { s.State = Snapshot })
+	r.f.set(func(s *Status) { s.State = StateSnapshot })
 	image := &imageReader{r: r.rd, h: sha256.New(), seen: r.seen}
 	if err := r.f.sink.Restore(ctx, image, image.verify); err != nil {
 		return err
@@ -322,7 +334,7 @@ func (r *replay[T]) snapshot(ctx context.Context, b []byte) error {
 		return ErrMalformed
 	}
 	r.pos = image.pos
-	r.f.set(func(s *Status) { s.State = Streaming; s.AppliedLSN, s.Epoch = r.pos.LSN, r.pos.Epoch })
+	r.f.set(func(s *Status) { s.State = StateStreaming; s.AppliedLSN, s.Epoch = r.pos.LSN, r.pos.Epoch })
 	return r.ack()
 }
 func (r *replay[T]) record(ctx context.Context, b []byte) error {
@@ -351,10 +363,10 @@ func (f *Follower[T]) handover(ctx context.Context, st io.Writer, k byte, b []by
 		if len(b) != len(h.Token) {
 			return ErrMalformed
 		}
-		h.Token = [16]byte(b)
+		h.Token = Token(b)
 	} else {
 		var err error
-		h, err = parseHandover(b)
+		h, err = ParseHandover(b)
 		if err != nil {
 			return err
 		}
@@ -366,29 +378,29 @@ func (f *Follower[T]) handover(ctx context.Context, st io.Writer, k byte, b []by
 	res := Result{Token: h.Token}
 	switch {
 	case k == abortFrame:
-		res.Code = f.c.Codes.Cancelled
+		res.Outcome = OutcomeCancelled
 	case !fresh:
-		res.Code = f.c.Codes.Rejected
+		res.Outcome = OutcomeRejected
 	default:
-		res.Code, res.NewEpoch = f.promote(ctx, h, pos)
+		res.Outcome, res.NewEpoch = f.promote(ctx, h, pos)
 	}
 	return writeFrame(st, resultFrame, res.Append(nil))
 }
 
-func (f *Follower[T]) promote(ctx context.Context, h Handover, pos Position) (uint32, uint64) {
+func (f *Follower[T]) promote(ctx context.Context, h Handover, pos Position) (Outcome, uint64) {
 	switch {
 	case f.c.Promote == nil:
-		return f.c.Codes.Rejected, 0
+		return OutcomeRejected, 0
 	case pos.LSN != h.LSN:
-		return f.c.Codes.Behind, 0
+		return OutcomeBehind, 0
 	default:
-		pctx, cancel := timeshim.WithTimeout(ctx, f.c.Clock, h.Deadline)
+		pctx, cancel := timeshim.WithTimeout(ctx, f.c.Clock, h.Timeout)
 		epoch, err := f.c.Promote(pctx, h)
 		cancel()
 		if err != nil || epoch == 0 {
-			return f.c.Codes.Failed, 0
+			return OutcomeFailed, 0
 		}
 		f.promoted = epoch
-		return 0, epoch
+		return OutcomeCommitted, epoch
 	}
 }
