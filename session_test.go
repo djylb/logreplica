@@ -1,0 +1,413 @@
+package logreplica
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/djylb/timeshim"
+)
+
+const initialValue = "old"
+
+func TestReplaceRevokeAndStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := NewSource(NewLog(3, 0, BytesCodec{}), nil, SourceConfig[string]{})
+		start := func(check func() error) (net.Conn, <-chan error) {
+			a, b := net.Pipe()
+			done := make(chan error, 1)
+			go func() {
+				done <- src.Serve(t.Context(), "peer", Subscription{ReadWriteCloser: a, From: 4, Check: check})
+			}()
+			synctest.Wait()
+			return b, done
+		}
+		first, done1 := start(nil)
+		defer func() { _ = first.Close() }()
+		revoked := false
+		second, done2 := start(func() error {
+			if revoked {
+				return ErrClosed
+			}
+			return nil
+		})
+		defer func() { _ = second.Close() }()
+		if !errors.Is(<-done1, ErrDisconnected) || len(src.Status()) != 1 {
+			t.Fatal("replacement")
+		}
+		revoked = true
+		src.Recheck()
+		synctest.Wait()
+		if !errors.Is(<-done2, ErrClosed) || len(src.Status()) != 0 {
+			t.Fatal("revocation")
+		}
+		src.Stop()
+		third, done3 := start(nil)
+		defer func() { _ = third.Close() }()
+		if !errors.Is(<-done3, ErrClosed) {
+			t.Fatal("closed source admitted a stream")
+		}
+	})
+}
+func TestSourceAckAndLag(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := NewLog(0, 0, BytesCodec{})
+		appendRow(t, log, 1, []byte("x"))
+		changes := make(chan bool, 2)
+		src := NewSource(log, nil, SourceConfig[string]{Heartbeat: time.Second, MaxLag: func() time.Duration { return time.Millisecond }, LagChanged: func(_ string, _ time.Duration, b bool) { changes <- b }})
+		a, b := net.Pipe()
+		defer func() { _ = b.Close() }()
+		done := make(chan error, 1)
+		go func() { done <- src.Serve(t.Context(), "p", Subscription{ReadWriteCloser: a, From: 1}) }()
+		r := bufio.NewReader(b)
+		k, _, err := readFrame(r)
+		if err != nil || k != recordFrame {
+			t.Fatal(k, err)
+		}
+		k, _, err = readFrame(r)
+		if err != nil || k != heartbeat || !<-changes {
+			t.Fatal(k, err)
+		}
+		if st := src.Status()[0]; st.Acked != 0 || st.Lag < time.Second {
+			t.Fatal(st)
+		}
+		if err := writeFrame(b, ackFrame, []byte{1}); err != nil {
+			t.Fatal(err)
+		}
+		if <-changes || src.Status()[0].Acked != 1 {
+			t.Fatal("ack")
+		}
+		if err := writeFrame(b, ackFrame, []byte{2}); err != nil {
+			t.Fatal(err)
+		}
+		if !errors.Is(<-done, ErrOrder) {
+			t.Fatal("future ACK")
+		}
+	})
+}
+func TestSnapshotAckAndStall(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		src := NewSource(NewLog(4, 0, BytesCodec{}), func(_ context.Context, w io.Writer) (Position, error) {
+			_, err := io.WriteString(w, "image")
+			return Position{4, 1}, err
+		}, SourceConfig[int]{WriteTimeout: time.Second})
+		a, b := net.Pipe()
+		reset := make(chan struct{})
+		defer func() { _ = b.Close() }()
+		done := make(chan error, 1)
+		go func() {
+			done <- src.Serve(t.Context(), 1, Subscription{ReadWriteCloser: a, WriteStalled: func() { close(reset) }})
+		}()
+		r := bufio.NewReader(b)
+		for _, want := range []byte{snapHead, snapData, snapEnd} {
+			k, _, err := readFrame(r)
+			if err != nil || k != want {
+				t.Fatal(k, err)
+			}
+		}
+		if st := src.Status()[0]; st.Acked != 0 {
+			t.Fatal(st)
+		}
+		if err := writeFrame(b, ackFrame, []byte{4}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if src.Status()[0].Acked != 4 {
+			t.Fatal("snapshot ACK")
+		}
+		// Leave the next heartbeat unread. Its write deadline must end Serve.
+		if err := <-done; !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		<-reset
+	})
+}
+func TestHandoverBarrier(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := NewLog(0, 0, BytesCodec{})
+		src := NewSource(log, nil, SourceConfig[int]{})
+		a, b := net.Pipe()
+		defer func() { _ = b.Close() }()
+		done := make(chan error, 1)
+		go func() { done <- src.Serve(t.Context(), 7, Subscription{ReadWriteCloser: a, From: 1}) }()
+		synctest.Wait()
+		h := Handover{LSN: 1, Epoch: 2, Deadline: time.Second, Token: [16]byte{42}}
+		type outcome struct {
+			Result
+			err error
+		}
+		result := make(chan outcome, 1)
+		go func() { r, err := src.Handover(t.Context(), 7, h); result <- outcome{r, err} }()
+		synctest.Wait()
+		if _, err := src.AbortHandover(t.Context(), 7, h.Token); !errors.Is(err, ErrBusy) {
+			t.Fatal(err)
+		}
+		// A result before the barrier (even with the requested token) is ignored.
+		answer := Result{Token: h.Token, NewEpoch: 3} // the host may require a higher epoch
+		if err := writeFrame(b, resultFrame, answer.Append(nil)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		select {
+		case <-result:
+			t.Fatal("early result")
+		default:
+		}
+		appendRow(t, log, 1, nil)
+		r := bufio.NewReader(b)
+		for _, want := range []byte{recordFrame, handoverFrame} {
+			k, _, err := readFrame(r)
+			if k != want || err != nil {
+				t.Fatal(k, err)
+			}
+		}
+		if err := writeFrame(b, resultFrame, answer.Append(nil)); err != nil {
+			t.Fatal(err)
+		}
+		_ = b.Close()
+		got := <-result
+		if got.err != nil || got.Result != answer {
+			t.Fatal(got)
+		}
+		if err := <-done; err == nil {
+			t.Fatal("expected stream closure")
+		}
+		if _, err := src.AbortHandover(t.Context(), 7, h.Token); !errors.Is(err, ErrDisconnected) {
+			t.Fatal(err)
+		}
+	})
+}
+func TestFollowerRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{RetryMin: time.Second, RetryMax: 2 * time.Second, SchemaRetry: time.Minute, Jitter: func(n int64) int64 { return n / 2 }})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		tries := make(chan time.Time, 5)
+		done := make(chan error, 1)
+		go func() {
+			i := 0
+			_, err := f.Run(ctx, func(context.Context, uint64) (io.ReadWriteCloser, error) {
+				tries <- time.Now()
+				i++
+				if i == 4 {
+					return nil, ErrSchema
+				}
+				return nil, io.EOF
+			})
+			done <- err
+		}()
+		last := <-tries
+		for _, wait := range []time.Duration{time.Second, 2 * time.Second, 2 * time.Second} {
+			at := <-tries
+			if d := at.Sub(last); d != wait {
+				t.Fatal(d, wait)
+			}
+			last = at
+		}
+		synctest.Wait()
+		if f.Status().State != PausedSchema {
+			t.Fatal(f.Status())
+		}
+		if _, err := f.Run(ctx, nil); !errors.Is(err, ErrBusy) {
+			t.Fatal(err)
+		}
+		f.Kick()
+		if at := <-tries; at != last {
+			t.Fatal("kick delayed")
+		}
+		cancel()
+		if !errors.Is(<-done, context.Canceled) || f.Status().State != Stopped {
+			t.Fatal(f.Status())
+		}
+	})
+}
+func TestLostPromotionResult(t *testing.T) {
+	token := [16]byte{3}
+	h := Handover{LSN: 0, Epoch: 7, Deadline: time.Second, Token: token}
+	calls := 0
+	f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{Promote: func(context.Context, Handover) (uint64, error) { calls++; return 7, nil }})
+	data := frame(t, handoverFrame, h.Append(nil))
+	open := func(context.Context, uint64) (io.ReadWriteCloser, error) {
+		return &script{Reader: bytes.NewReader(data), Writer: errorWriter{}}, nil
+	}
+	for range 2 {
+		epoch, err := f.Run(t.Context(), open)
+		if epoch != 7 || err != nil || calls != 1 {
+			t.Fatal(epoch, err, calls)
+		}
+	}
+}
+
+type errorWriter struct{}
+
+func (errorWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func TestAbortAcrossReconnect(t *testing.T) {
+	token := [16]byte{5}
+	h := Handover{LSN: 0, Epoch: 7, Deadline: time.Second, Token: token}
+	f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{Promote: func(context.Context, Handover) (uint64, error) { t.Fatal("void token promoted"); return 0, nil }})
+	for _, tc := range []struct {
+		b    []byte
+		code uint32
+		k    byte
+	}{{token[:], 4, abortFrame}, {h.Append(nil), 1, handoverFrame}} {
+		reply, err := input(t, f, frame(t, tc.k, tc.b))
+		if !errors.Is(err, io.EOF) || !bytes.Equal(reply, frame(t, resultFrame, Result{Token: token, Code: tc.code}.Append(nil))) {
+			t.Fatal(reply, err)
+		}
+	}
+}
+func TestOversizedRowUsesSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		log := NewLog(1, 0, BytesCodec{})
+		appendRow(t, log, 2, []byte("large"))
+		src := NewSource(log, func(_ context.Context, w io.Writer) (Position, error) {
+			p := Position{2, 0}
+			return p, json.NewEncoder(w).Encode(state{p, "large"})
+		}, SourceConfig[string]{MaxRecordBytes: 1})
+		s := &testSink{state: state{Position{1, 0}, initialValue}}
+		a, b := net.Pipe()
+		done := make(chan error, 1)
+		go func() { done <- src.Serve(t.Context(), "p", Subscription{ReadWriteCloser: a, From: 2}) }()
+		f := NewFollower(s, BytesCodec{}, FollowerConfig{})
+		fDone := make(chan error, 1)
+		go func() {
+			_, err := f.once(t.Context(), func(context.Context, uint64) (io.ReadWriteCloser, error) { return b, nil }, false)
+			fDone <- err
+		}()
+		synctest.Wait()
+		if s.LSN != 2 || s.Value != "large" || src.Status()[0].Acked != 2 {
+			t.Fatal(s.state, src.Status())
+		}
+		src.Stop()
+		if err := <-done; err == nil {
+			t.Fatal("expected stream closure")
+		}
+		if err := <-fDone; err == nil {
+			t.Fatal("expected disconnect")
+		}
+	})
+}
+
+func TestAckCoalescing(t *testing.T) {
+	clk := timeshim.NewFake(time.Unix(1, 0))
+	var w bytes.Buffer
+	a := &acknowledgements{clock: clk, interval: time.Second, writer: &w, interrupt: func() { t.Error("write failed") }}
+	for n := uint64(1); n <= 3; n++ {
+		if err := a.update(n, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.Equal(w.Bytes(), frame(t, ackFrame, []byte{1})) {
+		t.Fatal(w.Bytes())
+	}
+	// Advance virtual time through precisely one delayed ACK.
+	clk.Advance(time.Second)
+	if !bytes.Equal(w.Bytes(), append(frame(t, ackFrame, []byte{1}), frame(t, ackFrame, []byte{3})...)) {
+		t.Fatal(w.Bytes())
+	}
+	if err := a.update(4, false); err != nil {
+		t.Fatal(err)
+	}
+	a.close()
+	clk.Advance(time.Second)
+	if bytes.HasSuffix(w.Bytes(), frame(t, ackFrame, []byte{4})) {
+		t.Fatal("ACK after close")
+	}
+}
+
+func TestRetryUnrepresentableRecordWithSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var record bytes.Buffer
+		if err := writeRecord(&record, Record[[]byte]{LSN: 4, Rows: [][]byte{[]byte("too big")}}, BytesCodec{}, 1024); err != nil {
+			t.Fatal(err)
+		}
+		f := NewFollower(&testSink{state: state{Position{3, 1}, initialValue}}, BytesCodec{}, FollowerConfig{MaxRecordBytes: 1})
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var from []uint64
+		_, err := f.Run(ctx, func(_ context.Context, n uint64) (io.ReadWriteCloser, error) {
+			from = append(from, n)
+			if len(from) == 2 {
+				cancel()
+				return nil, context.Canceled
+			}
+			return &script{Reader: &record, Writer: io.Discard}, nil
+		})
+		if !errors.Is(err, context.Canceled) || !slices.Equal(from, []uint64{4, 0}) {
+			t.Fatal(from, err)
+		}
+	})
+}
+
+func TestPinLossAbortsStreamingImport(t *testing.T) {
+	log := NewLog(1, 33, BytesCodec{})
+	src := NewSource(log, func(_ context.Context, w io.Writer) (Position, error) {
+		if _, err := w.Write(make([]byte, 2*snapChunk)); err != nil {
+			return Position{}, err
+		}
+		for n := uint64(2); n <= 4; n++ {
+			if err := log.Append(Record[[]byte]{LSN: n, Rows: [][]byte{nil}}); err != nil {
+				return Position{}, err
+			}
+		}
+		return Position{1, 1}, nil
+	}, SourceConfig[int]{})
+	a, b := net.Pipe()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- src.Serve(ctx, 1, Subscription{ReadWriteCloser: a}) }()
+	sink := &testSink{state: state{Position{1, 1}, initialValue}}
+	f := NewFollower(sink, BytesCodec{}, FollowerConfig{})
+	_, err := f.once(ctx, func(context.Context, uint64) (io.ReadWriteCloser, error) { return b, nil }, true)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(<-done, ErrHistory) || sink.Value != initialValue {
+		t.Fatal(sink.state, err)
+	}
+}
+
+func TestBadFrameLengthDoesNotWaitForBody(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		a, b := net.Pipe()
+		defer func() { _ = a.Close(); _ = b.Close() }()
+		done := make(chan error, 1)
+		go func() { _, _, err := readFrame(bufio.NewReader(a)); done <- err }()
+		if _, err := b.Write(bytes.Repeat([]byte{0x80}, binary.MaxVarintLen64)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; !errors.Is(err, ErrMalformed) {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestDurableTokenClaim(t *testing.T) {
+	var claimed bool
+	cfg := FollowerConfig{ClaimToken: func(context.Context, [16]byte) (bool, error) { fresh := !claimed; claimed = true; return fresh, nil }, Promote: func(context.Context, Handover) (uint64, error) { t.Fatal("reused token"); return 0, nil }}
+	h := Handover{Epoch: 2, Deadline: time.Second, Token: [16]byte{5}}
+	one := NewFollower(new(testSink), BytesCodec{}, cfg)
+	reply, err := input(t, one, frame(t, abortFrame, h.Token[:]))
+	if !errors.Is(err, io.EOF) || len(reply) == 0 {
+		t.Fatal(err)
+	}
+	// A newly constructed follower uses the same durable claim.
+	two := NewFollower(new(testSink), BytesCodec{}, cfg)
+	reply, err = input(t, two, frame(t, handoverFrame, h.Append(nil)))
+	if !errors.Is(err, io.EOF) || !bytes.Equal(reply, frame(t, resultFrame, Result{Token: h.Token, Code: 1}.Append(nil))) {
+		t.Fatal(reply, err)
+	}
+	cfg.ClaimToken = func(context.Context, [16]byte) (bool, error) { return false, io.ErrClosedPipe }
+	three := NewFollower(new(testSink), BytesCodec{}, cfg)
+	reply, err = input(t, three, frame(t, abortFrame, h.Token[:]))
+	if !errors.Is(err, io.ErrClosedPipe) || len(reply) != 0 {
+		t.Fatal("undurable cancellation acknowledged", reply, err)
+	}
+}

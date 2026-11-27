@@ -1,0 +1,279 @@
+// Package logreplica streams atomic snapshots and committed transactions over a
+// reliable, ordered, full-duplex connection.
+package logreplica
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"math"
+	"sync"
+)
+
+// Errors returned by log access, stream validation and handover operations.
+var (
+	ErrHistory      = errors.New("logreplica: history unavailable")
+	ErrClosed       = errors.New("logreplica: closed")
+	ErrOrder        = errors.New("logreplica: nonconsecutive LSN")
+	ErrSchema       = errors.New("logreplica: incompatible schema")
+	ErrMalformed    = errors.New("logreplica: malformed stream")
+	ErrTooLarge     = errors.New("logreplica: size limit exceeded")
+	ErrBusy         = errors.New("logreplica: operation in progress")
+	ErrDisconnected = errors.New("logreplica: peer disconnected, outcome unknown")
+)
+
+// Position describes the same committed view as the image bytes.
+type Position struct {
+	LSN   uint64 `json:"lsn"`
+	Epoch uint64 `json:"epoch"`
+}
+
+// Record contains all after-images and the durable cursor update of one commit.
+// Published records and everything reachable through Rows must remain immutable.
+type Record[T any] struct {
+	LSN, Epoch, Rev uint64
+	Schema          uint64
+	Rows            []T
+}
+
+// Codec encodes one self-delimiting row. Size returns its encoded length.
+// Read must consume exactly one row. Each row must occupy at least one byte.
+type Codec[T any] interface {
+	Append(dst []byte, row T) []byte
+	Read(r *bytes.Reader) (T, error)
+	Size(row T) int
+}
+
+// Export writes one consistent read transaction and returns its position.
+type Export func(context.Context, io.Writer) (Position, error)
+
+// Log holds the recent immutable records. Append follows durable commit order.
+// A pinned snapshot may temporarily use twice the configured byte budget.
+type Log[T any] struct {
+	immediate          chan struct{}
+	mu                 sync.Mutex
+	codec              Codec[T]
+	entries            []entry[T]
+	last, bytes, limit uint64
+	pins               map[*pin]struct{}
+	notify             chan struct{}
+	generation         uint64
+	closed             bool
+}
+type entry[T any] struct {
+	rec  Record[T]
+	size uint64
+}
+type pin struct {
+	from   uint64
+	broken bool
+}
+
+// NewLog starts after last. A nonpositive budget selects 64 MiB.
+func NewLog[T any](last uint64, budget int64, codec Codec[T]) *Log[T] {
+	if budget <= 0 {
+		budget = defaultBudget
+	}
+	ready := make(chan struct{})
+	close(ready)
+	return &Log[T]{immediate: ready, last: last, limit: uint64(budget), codec: codec, notify: make(chan struct{}), pins: make(map[*pin]struct{})}
+}
+func (l *Log[T]) wake() { close(l.notify); l.notify = make(chan struct{}) }
+func (l *Log[T]) makeRoom(size uint64) {
+	for l.bytes > l.limit-size {
+		e := l.entries[0]
+		for p := range l.pins {
+			if !p.broken && e.rec.LSN > p.from {
+				if l.bytes <= 2*l.limit-size {
+					return
+				}
+				p.broken = true
+			}
+		}
+		l.bytes -= e.size
+		l.entries[0] = entry[T]{}
+		l.entries = l.entries[1:]
+	}
+}
+
+// Append publishes one commit. An oversized commit advances the log and
+// invalidates lagging cursors, forcing them to start from a fresh snapshot.
+func (l *Log[T]) Append(rec Record[T]) error {
+	const recordOverhead = 32
+	size := uint64(recordOverhead)
+	for _, row := range rec.Rows {
+		n := l.codec.Size(row)
+		if n <= 0 {
+			return ErrMalformed
+		}
+		if uint64(n) > l.limit || size > l.limit-uint64(n) {
+			size = l.limit + 1
+			break
+		}
+		size += uint64(n)
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return ErrClosed
+	}
+	if rec.LSN == 0 || rec.LSN != l.last+1 {
+		return ErrOrder
+	}
+	l.last = rec.LSN
+	if size > l.limit {
+		l.entries = nil
+		l.bytes = 0
+		for p := range l.pins {
+			p.broken = true
+		}
+	} else {
+		l.makeRoom(size)
+		l.entries = append(l.entries, entry[T]{rec, size})
+		l.bytes += size
+	}
+	l.wake()
+	return nil
+}
+
+// Reset discards history and invalidates existing cursors after a change of lineage.
+func (l *Log[T]) Reset(last uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.entries = nil
+	l.bytes = 0
+	l.last = last
+	l.generation++
+	for p := range l.pins {
+		p.broken = true
+	}
+	l.wake()
+}
+
+// Close wakes subscribers and permanently stops new operations.
+func (l *Log[T]) Close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.closed {
+		l.closed = true
+		l.entries = nil
+		l.bytes = 0
+		l.wake()
+	}
+}
+
+// Last returns the newest published LSN.
+func (l *Log[T]) Last() uint64 { l.mu.Lock(); defer l.mu.Unlock(); return l.last }
+
+// Tail returns retained records newer than the supplied LSN and the current high-water mark.
+func (l *Log[T]) Tail(after uint64) ([]Record[T], uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	var recs []Record[T]
+	for _, e := range l.entries {
+		if e.rec.LSN > after {
+			recs = append(recs, e.rec)
+		}
+	}
+	return recs, l.last
+}
+
+// Cursor follows a single generation of a log.
+type Cursor[T any] struct {
+	log               *Log[T]
+	after, generation uint64
+}
+
+// Subscribe starts strictly after the supplied durable position.
+func (l *Log[T]) Subscribe(after uint64) (*Cursor[T], error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.subscribe(after)
+}
+func (l *Log[T]) subscribe(after uint64) (*Cursor[T], error) {
+	if l.closed {
+		return nil, ErrClosed
+	}
+	if after > l.last || l.last-after > uint64(len(l.entries)) {
+		return nil, ErrHistory
+	}
+	return &Cursor[T]{l, after, l.generation}, nil
+}
+
+// Snapshot pins recent commits during export, then subscribes at the image cursor.
+// On error the destination may contain a partial image and must discard it.
+func (l *Log[T]) Snapshot(ctx context.Context, w io.Writer, export Export) (Position, *Cursor[T], error) {
+	if err := ctx.Err(); err != nil {
+		return Position{}, nil, err
+	}
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return Position{}, nil, ErrClosed
+	}
+	p := &pin{from: l.last}
+	l.pins[p] = struct{}{}
+	l.mu.Unlock()
+	defer func() { l.mu.Lock(); delete(l.pins, p); l.mu.Unlock() }()
+	pos, err := export(ctx, w)
+	if err != nil {
+		return pos, nil, err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return pos, nil, ctxErr
+	}
+	if p.broken {
+		return pos, nil, ErrHistory
+	}
+	c, err := l.subscribe(pos.LSN)
+	return pos, c, err
+}
+
+// ready allows an idle stream to wait for commits alongside its control frames.
+func (c *Cursor[T]) ready() <-chan struct{} {
+	l := c.log
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || c.generation != l.generation || c.after != l.last || c.after == math.MaxUint64 {
+		return l.immediate
+	}
+	return l.notify
+}
+
+// Next waits for the next commit, eviction, cancellation, reset or closure.
+func (c *Cursor[T]) Next(ctx context.Context) (Record[T], error) {
+	l := c.log
+	for {
+		var zero Record[T]
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		l.mu.Lock()
+		switch {
+		case l.closed:
+			l.mu.Unlock()
+			return zero, ErrClosed
+		case c.generation != l.generation || l.last-c.after > uint64(len(l.entries)):
+			l.mu.Unlock()
+			return zero, ErrHistory
+		case c.after < l.last:
+			rec := l.entries[uint64(len(l.entries))-(l.last-c.after)].rec
+			c.after++
+			l.mu.Unlock()
+			return rec, nil
+		case c.after == math.MaxUint64:
+			l.mu.Unlock()
+			return zero, ErrOrder
+		}
+		wake := l.notify
+		l.mu.Unlock()
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return zero, ctx.Err()
+		}
+	}
+}

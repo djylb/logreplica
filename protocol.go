@@ -1,0 +1,288 @@
+package logreplica
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"io"
+	"math"
+	"math/bits"
+	"time"
+)
+
+const (
+	defaultBudget            = 64 << 20
+	defaultWriteTimeout      = 30 * time.Second
+	defaultHeartbeat         = 5 * time.Second
+	defaultLag               = 30 * time.Second
+	defaultSchemaRetry       = 5 * time.Minute
+	jitterDivisor            = 5
+	frameMax                 = 1 << 20
+	snapChunk                = 256 << 10
+	snapHead            byte = 1
+	snapData            byte = 2
+	snapEnd             byte = 3
+	recordFrame         byte = 4
+	heartbeat           byte = 5
+	handoverFrame       byte = 6
+	abortFrame          byte = 7
+	ackFrame            byte = 16
+	resultFrame         byte = 17
+)
+
+func numbers(b []byte, values ...uint64) []byte {
+	for _, v := range values {
+		b = binary.AppendUvarint(b, v)
+	}
+	return b
+}
+func fields(b []byte, out ...*uint64) error {
+	for _, p := range out {
+		v, n := binary.Uvarint(b)
+		if n <= 0 {
+			return ErrMalformed
+		}
+		*p = v
+		b = b[n:]
+	}
+	if len(b) != 0 {
+		return ErrMalformed
+	}
+	return nil
+}
+func writeFrame(w io.Writer, kind byte, b []byte) error {
+	if len(b) >= frameMax {
+		return ErrTooLarge
+	}
+	frame := make([]byte, 0, binary.MaxVarintLen64+1+len(b))
+	frame = binary.AppendUvarint(frame, uint64(len(b))+1)
+	frame = append(frame, kind)
+	frame = append(frame, b...)
+	n, err := w.Write(frame)
+	if err == nil && n != len(frame) {
+		return io.ErrShortWrite
+	}
+	return err
+}
+
+// frameLength rejects an overflowing prefix at the tenth byte, even when the
+// peer keeps the connection open without sending a body.
+func frameLength(r *bufio.Reader) (uint64, error) {
+	const continuationBit = 0x80
+	var prefix [binary.MaxVarintLen64]byte
+	for i := range prefix {
+		b, err := r.ReadByte()
+		if err != nil {
+			if i != 0 && errors.Is(err, io.EOF) {
+				return 0, io.ErrUnexpectedEOF
+			}
+			return 0, err
+		}
+		prefix[i] = b
+		if b < continuationBit {
+			n, k := binary.Uvarint(prefix[:i+1])
+			if k > 0 {
+				return n, nil
+			}
+			break
+		}
+	}
+	return 0, ErrMalformed
+}
+func readFrame(r *bufio.Reader) (byte, []byte, error) {
+	n, err := frameLength(r)
+	if err != nil {
+		return 0, nil, err
+	}
+	if n == 0 {
+		return 0, nil, ErrMalformed
+	}
+	if n > frameMax {
+		return 0, nil, ErrTooLarge
+	}
+	b := make([]byte, n)
+	_, err = io.ReadFull(r, b)
+	return b[0], b[1:], err
+}
+
+// writeRecord groups whole encoded rows. Validate sizes before emitting the first
+// fragment so a single row exceeding the frame limit can fall back to a snapshot.
+func writeRecord[T any](w io.Writer, rec Record[T], codec Codec[T], limit int64) error {
+	const headerRoom = 64
+	const room = frameMax - headerRoom
+	var total int64
+	for _, r := range rec.Rows {
+		n := codec.Size(r)
+		if n <= 0 {
+			return ErrMalformed
+		}
+		if n > room || int64(n) > limit-total {
+			return ErrTooLarge
+		}
+		total += int64(n)
+	}
+	for rows := rec.Rows; ; {
+		count, size := 0, 0
+		for _, r := range rows {
+			n := codec.Size(r)
+			if size+n > room {
+				break
+			}
+			size += n
+			count++
+		}
+		b := numbers(make([]byte, 0, size+headerRoom), rec.LSN, rec.Epoch, rec.Rev, rec.Schema)
+		more := count < len(rows)
+		if more {
+			b = append(b, 1)
+		} else {
+			b = append(b, 0)
+		}
+		b = numbers(b, uint64(count))
+		for _, r := range rows[:count] {
+			b = codec.Append(b, r)
+		}
+		if err := writeFrame(w, recordFrame, b); err != nil {
+			return err
+		}
+		if !more {
+			return nil
+		}
+		rows = rows[count:]
+	}
+}
+func decodePart[T any](b []byte, schema uint64, codec Codec[T], acc *Record[T], size *int64, limit int64) (bool, error) {
+	r := bytes.NewReader(b)
+	var v [4]uint64
+	for i := range v {
+		x, err := binary.ReadUvarint(r)
+		if err != nil {
+			return false, ErrMalformed
+		}
+		v[i] = x
+	}
+	if v[0] == 0 {
+		return false, ErrOrder
+	}
+	if v[3] != schema {
+		return false, ErrSchema
+	}
+	if acc.LSN != 0 && (v[0] != acc.LSN || v[1] != acc.Epoch || v[2] != acc.Rev) {
+		return false, ErrMalformed
+	}
+	acc.LSN, acc.Epoch, acc.Rev, acc.Schema = v[0], v[1], v[2], schema
+	more, err := r.ReadByte()
+	if err != nil || more > 1 {
+		return false, ErrMalformed
+	}
+	n, err := binary.ReadUvarint(r)
+	if err != nil || n > uint64(max(0, r.Len())) || more == 1 && n == 0 {
+		return false, ErrMalformed
+	}
+	if int64(r.Len()) > limit-*size {
+		return false, ErrTooLarge
+	}
+	*size += int64(r.Len())
+	for range n {
+		before := r.Len()
+		row, err := codec.Read(r)
+		if err != nil {
+			return false, err
+		}
+		if before == r.Len() {
+			return false, ErrMalformed
+		}
+		acc.Rows = append(acc.Rows, row)
+	}
+	if r.Len() != 0 {
+		return false, ErrMalformed
+	}
+	return more == 1, nil
+}
+
+// Handover requests promotion at the exact durable LSN, within Deadline.
+type Handover struct {
+	LSN, Epoch uint64
+	Deadline   time.Duration
+	Token      [16]byte
+}
+
+// Append encodes a handover for a protocol peer.
+func (h Handover) Append(b []byte) []byte {
+	return append(numbers(b, h.LSN, h.Epoch, uint64(max(0, h.Deadline.Milliseconds()))), h.Token[:]...)
+}
+func parseHandover(b []byte) (Handover, error) {
+	var h Handover
+	var ms uint64
+	if len(b) < len(h.Token) {
+		return h, ErrMalformed
+	}
+	i := len(b) - len(h.Token)
+	if err := fields(b[:i], &h.LSN, &h.Epoch, &ms); err != nil || ms == 0 || ms > uint64(math.MaxInt64/time.Millisecond) {
+		return h, ErrMalformed
+	}
+	h.Deadline = time.Duration(ms) * time.Millisecond
+	copy(h.Token[:], b[i:])
+	return h, nil
+}
+
+// Result carries the host's numeric outcome. Code zero means committed.
+type Result struct {
+	Token    [16]byte
+	Code     uint32
+	NewEpoch uint64
+}
+
+// Append encodes the handover outcome.
+func (h Result) Append(b []byte) []byte {
+	return numbers(append(b, h.Token[:]...), uint64(h.Code), h.NewEpoch)
+}
+
+// ParseResult decodes one complete handover outcome.
+func ParseResult(b []byte) (Result, error) {
+	var h Result
+	var code uint64
+	if len(b) < len(h.Token) {
+		return h, ErrMalformed
+	}
+	copy(h.Token[:], b[:16])
+	if err := fields(b[16:], &code, &h.NewEpoch); err != nil || code > math.MaxUint32 {
+		return h, ErrMalformed
+	}
+	h.Code = uint32(code)
+	return h, nil
+}
+
+// bufferedFrame keeps batching from waiting on a partial frame or delaying
+// the ACK for a transaction already received in full.
+func bufferedFrame(r *bufio.Reader) bool {
+	b, _ := r.Peek(r.Buffered())
+	n, k := binary.Uvarint(b)
+	return k > 0 && n <= uint64(len(b[k:]))
+}
+
+// BytesCodec encodes arbitrary bytes as a length followed by the payload.
+type BytesCodec struct{}
+
+// Size returns the length of the prefix and payload.
+func (BytesCodec) Size(row []byte) int {
+	const varintBits = 7
+	return max(1, (bits.Len(uint(len(row)))+varintBits-1)/varintBits) + len(row)
+}
+
+// Append appends one length-prefixed row.
+func (BytesCodec) Append(dst, row []byte) []byte {
+	return append(binary.AppendUvarint(dst, uint64(len(row))), row...)
+}
+
+// Read consumes a single length-prefixed row.
+func (BytesCodec) Read(r *bytes.Reader) ([]byte, error) {
+	n, err := binary.ReadUvarint(r)
+	if err != nil || n > uint64(max(0, r.Len())) {
+		return nil, ErrMalformed
+	}
+	row := make([]byte, n)
+	_, err = io.ReadFull(r, row)
+	return row, err
+}
