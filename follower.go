@@ -138,7 +138,7 @@ func NewFollower[T any](sink Sink[T], codec Codec[T], c FollowerConfig) *Followe
 		c.SchemaRetry = defaultSchemaRetry
 	}
 	if c.Jitter == nil {
-		c.Jitter = func(d time.Duration) time.Duration { return rand.N(d + 1) }
+		c.Jitter = func(d time.Duration) time.Duration { return rand.N(d + 1) } //nolint:gosec // Jitter only spreads retries and needs no cryptographic guarantees.
 	}
 	if c.ClaimToken == nil {
 		used := make(map[Token]struct{})
@@ -195,7 +195,8 @@ func (f *Follower[T]) Run(ctx context.Context, open Open) (uint64, error) {
 		} else {
 			span := delay / jitterDivisor
 			if span > 0 {
-				delta := min(f.c.Jitter(2*span), 2*span) - span
+				width := jitterWindows * span
+				delta := min(f.c.Jitter(width), width) - span
 				if delta < 0 || delay <= math.MaxInt64-delta {
 					wait += delta
 				}
@@ -297,17 +298,7 @@ func (r *replay[T]) read(ctx context.Context) error {
 				return err
 			}
 		case heartbeat:
-			var high, ms uint64
-			if err := fields(b, &high, &ms); err != nil {
-				return ErrMalformed
-			}
-			if ms > uint64(math.MaxInt64/time.Millisecond) {
-				return ErrMalformed
-			}
-			lag := time.Duration(ms) * time.Millisecond
-			r.f.set(func(s *Status) { s.PrimaryLSN, s.Lag = high, lag })
-			r.f.observe(nil)
-			if err := r.ack(); err != nil {
+			if err := r.heartbeat(b); err != nil {
 				return err
 			}
 		case handoverFrame, abortFrame:
@@ -316,6 +307,19 @@ func (r *replay[T]) read(ctx context.Context) error {
 			}
 		}
 	}
+}
+func (r *replay[T]) heartbeat(b []byte) error {
+	var high, ms uint64
+	if err := fields(b, &high, &ms); err != nil {
+		return ErrMalformed
+	}
+	if ms > uint64(math.MaxInt64/time.Millisecond) {
+		return ErrMalformed
+	}
+	lag := time.Duration(ms) * time.Millisecond
+	r.f.set(func(s *Status) { s.PrimaryLSN, s.Lag = high, lag })
+	r.f.observe(nil)
+	return r.ack()
 }
 func (r *replay[T]) snapshot(ctx context.Context, b []byte) error {
 	var schema uint64

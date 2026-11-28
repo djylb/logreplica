@@ -18,6 +18,7 @@ const (
 	defaultLag               = 30 * time.Second
 	defaultSchemaRetry       = 5 * time.Minute
 	jitterDivisor            = 5
+	jitterWindows            = 2 // the jitter draw spans two half-widths: the delay is the midpoint
 	frameMax                 = 1 << 20
 	snapChunk                = 256 << 10
 	snapHead            byte = 1
