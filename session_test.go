@@ -249,7 +249,7 @@ func TestLostPromotionResult(t *testing.T) {
 
 type errorWriter struct{}
 
-func (errorWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+func (errorWriter) Write(_ []byte) (int, error) { return 0, io.ErrClosedPipe }
 func TestAbortAcrossReconnect(t *testing.T) {
 	token := Token{5}
 	h := Handover{LSN: 0, Epoch: 7, Timeout: time.Second, Token: token}
