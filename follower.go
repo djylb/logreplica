@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/djylb/lifecycle/backoff"
 	"github.com/djylb/timeshim"
 )
 
@@ -62,9 +63,9 @@ type Status struct {
 type FollowerConfig struct {
 	// Clock drives timers and timestamps; nil selects the system clock.
 	Clock timeshim.Clock
-	// Schema must equal the source's schema; otherwise Run pauses for
-	// SchemaRetry between attempts.
-	Schema uint64
+	// Rand supplies randomness for reconnect jitter. Nil uses the default
+	// process-wide random source from math/rand/v2.
+	Rand backoff.Source
 	// ClaimToken consumes an attempt before processing HANDOVER or ABORT. It
 	// returns true only on first use. To survive process restarts, store the
 	// claim durably before returning. An error ends the stream without a result.
@@ -77,9 +78,9 @@ type FollowerConfig struct {
 	// OnStatus receives the status on heartbeat, retry and stop; err explains
 	// a failed attempt and is nil otherwise.
 	OnStatus func(st Status, err error)
-	// Jitter returns a uniformly random duration in [0, d]. Nil selects
-	// process randomness.
-	Jitter func(d time.Duration) time.Duration
+	// Schema must equal the source's schema; otherwise Run pauses for
+	// SchemaRetry between attempts.
+	Schema uint64
 	// AckInterval is the minimum spacing between record ACKs (default 200 ms).
 	AckInterval time.Duration
 	// WriteTimeout bounds a single ACK or result write (default 30 s).
@@ -87,7 +88,7 @@ type FollowerConfig struct {
 	// RetryMin is the first reconnect delay (default 1 s). It doubles after
 	// each failed attempt and resets after a successful connection.
 	RetryMin time.Duration
-	// RetryMax caps the reconnect delay (default 1 min, at least RetryMin).
+	// RetryMax caps the delay before applying ±20% jitter (default 1 min, at least RetryMin).
 	RetryMax time.Duration
 	// SchemaRetry is the delay after a schema mismatch (default 5 min).
 	SchemaRetry time.Duration
@@ -103,10 +104,10 @@ type FollowerConfig struct {
 type Follower[T any] struct {
 	sink     Sink[T]
 	codec    Codec[T]
+	kick     chan struct{}
+	st       Status
 	c        FollowerConfig
 	mu       sync.Mutex
-	st       Status
-	kick     chan struct{}
 	running  atomic.Bool
 	promoted uint64
 }
@@ -137,8 +138,8 @@ func NewFollower[T any](sink Sink[T], codec Codec[T], c FollowerConfig) *Followe
 	if c.SchemaRetry <= 0 {
 		c.SchemaRetry = defaultSchemaRetry
 	}
-	if c.Jitter == nil {
-		c.Jitter = func(d time.Duration) time.Duration { return rand.N(d + 1) } //nolint:gosec // Jitter only spreads retries and needs no cryptographic guarantees.
+	if c.Rand == nil {
+		c.Rand = retryRand{}
 	}
 	if c.ClaimToken == nil {
 		used := make(map[Token]struct{})
@@ -150,6 +151,12 @@ func NewFollower[T any](sink Sink[T], codec Codec[T], c FollowerConfig) *Followe
 	}
 	p := sink.Position()
 	return &Follower[T]{sink: sink, codec: codec, c: c, st: Status{State: StateIdle, AppliedLSN: p.LSN, Epoch: p.Epoch}, kick: make(chan struct{}, 1)}
+}
+
+type retryRand struct{}
+
+func (retryRand) Int64N(n int64) int64 {
+	return rand.Int64N(n) //nolint:gosec // Reconnect jitter only spreads retries.
 }
 
 // Kick wakes a pending retry when connectivity changes.
@@ -178,7 +185,7 @@ func (f *Follower[T]) Run(ctx context.Context, open Open) (uint64, error) {
 	defer f.running.Store(false)
 	defer func() { f.set(func(s *Status) { s.State = StateStopped }); f.observe(nil) }()
 	snapshotNeeded := false
-	delay := f.c.RetryMin
+	retry := backoff.New(backoff.Config{Initial: f.c.RetryMin, Max: f.c.RetryMax}, f.c.Rand)
 	for f.promoted == 0 && ctx.Err() == nil {
 		got, err := f.once(ctx, open, snapshotNeeded)
 		if ctx.Err() != nil || f.promoted != 0 {
@@ -186,22 +193,14 @@ func (f *Follower[T]) Run(ctx context.Context, open Open) (uint64, error) {
 		}
 		if got {
 			snapshotNeeded = errors.Is(err, ErrTooLarge)
-			delay = f.c.RetryMin
+			retry.Reset()
 		}
-		wait := delay
+		var wait time.Duration
 		if errors.Is(err, ErrSchema) {
 			wait = f.c.SchemaRetry
 			f.set(func(s *Status) { s.State = StatePausedSchema })
 		} else {
-			span := delay / jitterDivisor
-			if span > 0 {
-				width := jitterWindows * span
-				delta := min(f.c.Jitter(width), width) - span
-				if delta < 0 || delay <= math.MaxInt64-delta {
-					wait += delta
-				}
-			}
-			delay += min(delay, f.c.RetryMax-delay)
+			wait = retry.Next()
 			f.set(func(s *Status) { s.State = StateIdle })
 		}
 		f.observe(err)

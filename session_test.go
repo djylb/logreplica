@@ -186,9 +186,26 @@ func TestHandoverBarrier(t *testing.T) {
 		}
 	})
 }
+
+type retryTestRand struct {
+	draws int
+}
+
+func (r *retryTestRand) Int64N(n int64) int64 {
+	r.draws++
+	switch r.draws {
+	case 1:
+		return n - 1
+	case 2:
+		return 0
+	default:
+		return n / 2
+	}
+}
+
 func TestFollowerRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{RetryMin: time.Second, RetryMax: 2 * time.Second, SchemaRetry: time.Minute, Jitter: func(d time.Duration) time.Duration { return d / 2 }})
+		f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{RetryMin: time.Second, RetryMax: 2 * time.Second, SchemaRetry: time.Minute, Rand: &retryTestRand{}})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		tries := make(chan time.Time, 5)
@@ -198,7 +215,10 @@ func TestFollowerRetry(t *testing.T) {
 			_, err := f.Run(ctx, func(context.Context, uint64) (io.ReadWriteCloser, error) {
 				tries <- time.Now()
 				i++
-				if i == 4 {
+				switch i {
+				case 4:
+					return &script{Reader: bytes.NewReader(nil), Writer: io.Discard}, nil
+				case 5, 6:
 					return nil, ErrSchema
 				}
 				return nil, io.EOF
@@ -206,7 +226,7 @@ func TestFollowerRetry(t *testing.T) {
 			done <- err
 		}()
 		last := <-tries
-		for _, wait := range []time.Duration{time.Second, 2 * time.Second, 2 * time.Second} {
+		for _, wait := range []time.Duration{1200 * time.Millisecond, 1600 * time.Millisecond, 2 * time.Second, time.Second} {
 			at := <-tries
 			if d := at.Sub(last); d != wait {
 				t.Fatal(d, wait)
@@ -220,6 +240,12 @@ func TestFollowerRetry(t *testing.T) {
 		if _, err := f.Run(ctx, nil); !errors.Is(err, ErrBusy) {
 			t.Fatal(err)
 		}
+		at := <-tries
+		if d := at.Sub(last); d != time.Minute {
+			t.Fatalf("schema retry after %s", d)
+		}
+		last = at
+		synctest.Wait()
 		f.Kick()
 		if at := <-tries; at != last {
 			t.Fatal("kick delayed")
