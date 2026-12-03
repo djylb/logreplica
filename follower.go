@@ -58,6 +58,13 @@ type Status struct {
 	LastSeen time.Time
 }
 
+// HandoverRequest is one decoded HANDOVER or ABORT. For ABORT, only Token is
+// present on the wire and the other Handover fields are zero.
+type HandoverRequest struct {
+	Handover
+	Abort bool
+}
+
 // FollowerConfig controls retry and replay. Zero or negative durations and
 // limits select the documented defaults.
 type FollowerConfig struct {
@@ -66,6 +73,20 @@ type FollowerConfig struct {
 	// Rand supplies randomness for reconnect jitter. Nil uses the default
 	// process-wide random source from math/rand/v2.
 	Rand backoff.Source
+	// DecideHandover, when set, replaces ClaimToken and Promote. It is called
+	// once per valid request after flushing preceding records. pos is the
+	// resulting durable position. HANDOVER bounds ctx by the request Timeout.
+	// ABORT uses the Run context.
+	//
+	// Resolve prior decisions first. For a new promotion, check pos.LSN
+	// against the request LSN and atomically persist the decision with the
+	// role change. Return OutcomeCancelled only after a durable cancellation.
+	// The result must echo the token, with a nonzero NewEpoch exactly for
+	// OutcomeCommitted. A commit from either request makes Run return that
+	// epoch even if its reply is lost. Other outcomes continue the stream.
+	// An error (including uncertain storage) ends the stream without a
+	// result. An invalid result does the same with ErrInvalid.
+	DecideHandover func(ctx context.Context, req HandoverRequest, pos Position) (Result, error)
 	// ClaimToken consumes an attempt before processing HANDOVER or ABORT. It
 	// returns true only on first use. To survive process restarts, store the
 	// claim durably before returning. An error ends the stream without a result.
@@ -141,7 +162,7 @@ func NewFollower[T any](sink Sink[T], codec Codec[T], c FollowerConfig) *Followe
 	if c.Rand == nil {
 		c.Rand = retryRand{}
 	}
-	if c.ClaimToken == nil {
+	if c.DecideHandover == nil && c.ClaimToken == nil {
 		used := make(map[Token]struct{})
 		c.ClaimToken = func(_ context.Context, t Token) (bool, error) {
 			_, seen := used[t]
@@ -374,20 +395,43 @@ func (f *Follower[T]) handover(ctx context.Context, st io.Writer, k byte, b []by
 			return err
 		}
 	}
-	fresh, err := f.c.ClaimToken(ctx, h.Token)
+	res, err := f.decideHandover(ctx, HandoverRequest{Handover: h, Abort: k == abortFrame}, pos)
 	if err != nil {
 		return err
 	}
+	if res.Token != h.Token || res.Outcome > OutcomeCancelled || (res.Outcome == OutcomeCommitted) != (res.NewEpoch != 0) {
+		return ErrInvalid
+	}
+	if res.Outcome == OutcomeCommitted {
+		f.promoted = res.NewEpoch
+	}
+	return writeFrame(st, resultFrame, res.Append(nil))
+}
+
+func (f *Follower[T]) decideHandover(ctx context.Context, req HandoverRequest, pos Position) (Result, error) {
+	if f.c.DecideHandover != nil {
+		if !req.Abort {
+			var cancel context.CancelFunc
+			ctx, cancel = timeshim.WithTimeout(ctx, f.c.Clock, req.Timeout)
+			defer cancel()
+		}
+		return f.c.DecideHandover(ctx, req, pos)
+	}
+	h := req.Handover
+	fresh, err := f.c.ClaimToken(ctx, h.Token)
+	if err != nil {
+		return Result{}, err
+	}
 	res := Result{Token: h.Token}
 	switch {
-	case k == abortFrame:
+	case req.Abort:
 		res.Outcome = OutcomeCancelled
 	case !fresh:
 		res.Outcome = OutcomeRejected
 	default:
 		res.Outcome, res.NewEpoch = f.promote(ctx, h, pos)
 	}
-	return writeFrame(st, resultFrame, res.Append(nil))
+	return res, nil
 }
 
 func (f *Follower[T]) promote(ctx context.Context, h Handover, pos Position) (Outcome, uint64) {
@@ -403,7 +447,6 @@ func (f *Follower[T]) promote(ctx context.Context, h Handover, pos Position) (Ou
 		if err != nil || epoch == 0 {
 			return OutcomeFailed, 0
 		}
-		f.promoted = epoch
 		return OutcomeCommitted, epoch
 	}
 }

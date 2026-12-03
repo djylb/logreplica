@@ -437,3 +437,115 @@ func TestDurableTokenClaim(t *testing.T) {
 		t.Fatal("undurable cancellation acknowledged", reply, err)
 	}
 }
+
+func TestFollowerDurableDecision(t *testing.T) {
+	h := Handover{Token: Token{42}, LSN: 1, Epoch: 7, Timeout: time.Second}
+	clk := timeshim.NewFake(time.Unix(1, 0))
+	for _, tc := range []struct {
+		name     string
+		requests []byte
+		want     Result
+	}{
+		{"committed", []byte{handoverFrame, handoverFrame, abortFrame}, Result{Token: h.Token, Outcome: OutcomeCommitted, NewEpoch: 8}},
+		{"cancelled", []byte{abortFrame, abortFrame, handoverFrame}, Result{Token: h.Token, Outcome: OutcomeCancelled}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := new(testSink)
+			var stored *Result // The caller's decision survives follower reconstruction.
+			for i, kind := range tc.requests {
+				// Replay the same request after the sink has moved past the barrier.
+				wantPos := Position{LSN: 2, Epoch: 4}
+				if i == 0 {
+					wantPos = Position{LSN: h.LSN, Epoch: 3}
+				}
+				req := HandoverRequest{Handover: h}
+				body := h.Append(nil)
+				if kind == abortFrame {
+					req = HandoverRequest{Abort: true, Handover: Handover{Token: h.Token}}
+					body = h.Token[:]
+				}
+				calls := 0
+				f := NewFollower(sink, BytesCodec{}, FollowerConfig{
+					Clock: clk,
+					ClaimToken: func(context.Context, Token) (bool, error) {
+						t.Fatal("unexpected claim")
+						return false, nil
+					},
+					Promote: func(context.Context, Handover) (uint64, error) {
+						t.Fatal("unexpected promotion callback")
+						return 0, nil
+					},
+					DecideHandover: func(ctx context.Context, got HandoverRequest, pos Position) (Result, error) {
+						calls++
+						if got != req || pos != wantPos || pos != sink.Position() {
+							t.Fatalf("request %v, position %v, sink %v", got, pos, sink.Position())
+						}
+						if got.Abort {
+							if ctx != t.Context() {
+								t.Fatal("abort lost the run context")
+							}
+						} else if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(clk.Now().Add(h.Timeout)) {
+							t.Fatalf("handover deadline %v", deadline)
+						}
+						if stored == nil {
+							stored = &Result{Token: got.Token, Outcome: OutcomeCancelled}
+							if !got.Abort {
+								stored.Outcome, stored.NewEpoch = OutcomeCommitted, got.Epoch+1
+							}
+						}
+						return *stored, nil
+					},
+				})
+				var data bytes.Buffer
+				var wantReply []byte
+				if sink.Position() != wantPos {
+					if err := writeRecord(&data, Record[[]byte]{LSN: wantPos.LSN, Epoch: wantPos.Epoch}, BytesCodec{}, 128); err != nil {
+						t.Fatal(err)
+					}
+					wantReply = frame(t, ackFrame, numbers(nil, wantPos.LSN))
+				}
+				data.Write(frame(t, kind, body))
+				wantReply = append(wantReply, frame(t, resultFrame, tc.want.Append(nil))...)
+				var wantErr error = io.EOF
+				if tc.want.Outcome == OutcomeCommitted {
+					wantErr = nil
+				}
+				reply, err := input(t, f, data.Bytes())
+				if calls != 1 || !errors.Is(err, wantErr) || !bytes.Equal(reply, wantReply) || f.promoted != tc.want.NewEpoch {
+					t.Fatalf("request %d: calls %d, reply %x, epoch %d, err %v", i, calls, reply, f.promoted, err)
+				}
+			}
+		})
+	}
+}
+
+func TestFollowerDecisionError(t *testing.T) {
+	h := Handover{Token: Token{7}, Timeout: time.Second}
+	storageErr := errors.New("decision unavailable")
+	for _, tc := range []struct {
+		name   string
+		result Result
+		err    error
+		want   error
+	}{
+		{"storage", Result{Token: h.Token, Outcome: OutcomeCancelled}, storageErr, storageErr},
+		{"wrong token", Result{Token: Token{8}, Outcome: OutcomeCommitted, NewEpoch: 1}, nil, ErrInvalid},
+		{"unknown outcome", Result{Token: h.Token, Outcome: 99}, nil, ErrInvalid},
+		{"missing epoch", Result{Token: h.Token, Outcome: OutcomeCommitted}, nil, ErrInvalid},
+		{"unexpected epoch", Result{Token: h.Token, Outcome: OutcomeCancelled, NewEpoch: 1}, nil, ErrInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{
+				DecideHandover: func(context.Context, HandoverRequest, Position) (Result, error) {
+					return tc.result, tc.err
+				},
+			})
+			for _, data := range [][]byte{frame(t, handoverFrame, h.Append(nil)), frame(t, abortFrame, h.Token[:])} {
+				reply, err := input(t, f, data)
+				if !errors.Is(err, tc.want) || len(reply) != 0 || f.promoted != 0 {
+					t.Fatal(reply, err, f.promoted)
+				}
+			}
+		})
+	}
+}
