@@ -506,7 +506,7 @@ func TestFollowerDurableDecision(t *testing.T) {
 				}
 				data.Write(frame(t, kind, body))
 				wantReply = append(wantReply, frame(t, resultFrame, tc.want.Append(nil))...)
-				var wantErr error = io.EOF
+				wantErr := io.EOF
 				if tc.want.Outcome == OutcomeCommitted {
 					wantErr = nil
 				}
