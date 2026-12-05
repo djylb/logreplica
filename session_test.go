@@ -461,56 +461,22 @@ func TestFollowerDurableDecision(t *testing.T) {
 				req := HandoverRequest{Handover: h}
 				body := h.Append(nil)
 				if kind == abortFrame {
-					req = HandoverRequest{Abort: true, Handover: Handover{Token: h.Token}}
+					req = HandoverRequest{Abort: true, Token: h.Token}
 					body = h.Token[:]
 				}
 				calls := 0
 				f := NewFollower(sink, BytesCodec{}, FollowerConfig{
-					Clock: clk,
-					ClaimToken: func(context.Context, Token) (bool, error) {
-						t.Fatal("unexpected claim")
-						return false, nil
-					},
-					Promote: func(context.Context, Handover) (uint64, error) {
-						t.Fatal("unexpected promotion callback")
-						return 0, nil
-					},
-					DecideHandover: func(ctx context.Context, got HandoverRequest, pos Position) (Result, error) {
-						calls++
-						if got != req || pos != wantPos || pos != sink.Position() {
-							t.Fatalf("request %v, position %v, sink %v", got, pos, sink.Position())
-						}
-						if got.Abort {
-							if ctx != t.Context() {
-								t.Fatal("abort lost the run context")
-							}
-						} else if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(clk.Now().Add(h.Timeout)) {
-							t.Fatalf("handover deadline %v", deadline)
-						}
-						if stored == nil {
-							stored = &Result{Token: got.Token, Outcome: OutcomeCancelled}
-							if !got.Abort {
-								stored.Outcome, stored.NewEpoch = OutcomeCommitted, got.Epoch+1
-							}
-						}
-						return *stored, nil
-					},
+					Clock:          clk,
+					ClaimToken:     unexpectedClaim(t),
+					Promote:        unexpectedPromote(t),
+					DecideHandover: storedDecision(t, clk, sink, req, wantPos, &stored, &calls),
 				})
-				var data bytes.Buffer
-				var wantReply []byte
-				if sink.Position() != wantPos {
-					if err := writeRecord(&data, Record[[]byte]{LSN: wantPos.LSN, Epoch: wantPos.Epoch}, BytesCodec{}, 128); err != nil {
-						t.Fatal(err)
-					}
-					wantReply = frame(t, ackFrame, numbers(nil, wantPos.LSN))
-				}
-				data.Write(frame(t, kind, body))
-				wantReply = append(wantReply, frame(t, resultFrame, tc.want.Append(nil))...)
+				data, wantReply := durableDecisionInput(t, sink, wantPos, kind, body, tc.want)
 				wantErr := io.EOF
 				if tc.want.Outcome == OutcomeCommitted {
 					wantErr = nil
 				}
-				reply, err := input(t, f, data.Bytes())
+				reply, err := input(t, f, data)
 				if calls != 1 || !errors.Is(err, wantErr) || !bytes.Equal(reply, wantReply) || f.promoted != tc.want.NewEpoch {
 					t.Fatalf("request %d: calls %d, reply %x, epoch %d, err %v", i, calls, reply, f.promoted, err)
 				}
@@ -519,16 +485,75 @@ func TestFollowerDurableDecision(t *testing.T) {
 	}
 }
 
+func unexpectedClaim(t *testing.T) func(context.Context, Token) (bool, error) {
+	t.Helper()
+	return func(context.Context, Token) (bool, error) {
+		t.Fatal("unexpected claim")
+		return false, nil
+	}
+}
+
+func unexpectedPromote(t *testing.T) func(context.Context, Handover) (uint64, error) {
+	t.Helper()
+	return func(context.Context, Handover) (uint64, error) {
+		t.Fatal("unexpected promotion callback")
+		return 0, nil
+	}
+}
+
+// storedDecision checks each decision request and answers with the first
+// decision it recorded in *stored, as a durable store would.
+func storedDecision(t *testing.T, clk *timeshim.Fake, sink *testSink, req HandoverRequest, wantPos Position, stored **Result, calls *int) func(context.Context, HandoverRequest, Position) (Result, error) {
+	t.Helper()
+	return func(ctx context.Context, got HandoverRequest, pos Position) (Result, error) {
+		*calls++
+		if got != req || pos != wantPos || pos != sink.Position() {
+			t.Fatalf("request %v, position %v, sink %v", got, pos, sink.Position())
+		}
+		if got.Abort {
+			if ctx != t.Context() {
+				t.Fatal("abort lost the run context")
+			}
+		} else if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(clk.Now().Add(req.Timeout)) {
+			t.Fatalf("handover deadline %v", deadline)
+		}
+		if *stored == nil {
+			*stored = &Result{Token: got.Token, Outcome: OutcomeCancelled}
+			if !got.Abort {
+				(*stored).Outcome, (*stored).NewEpoch = OutcomeCommitted, got.Epoch+1
+			}
+		}
+		return **stored, nil
+	}
+}
+
+// durableDecisionInput is the stream that moves the sink to wantPos and
+// then sends one decision request, with the reply it must produce.
+func durableDecisionInput(t *testing.T, sink *testSink, wantPos Position, kind byte, body []byte, want Result) ([]byte, []byte) {
+	t.Helper()
+	var data bytes.Buffer
+	var wantReply []byte
+	if sink.Position() != wantPos {
+		if err := writeRecord(&data, Record[[]byte]{LSN: wantPos.LSN, Epoch: wantPos.Epoch}, BytesCodec{}, 128); err != nil {
+			t.Fatal(err)
+		}
+		wantReply = frame(t, ackFrame, numbers(nil, wantPos.LSN))
+	}
+	data.Write(frame(t, kind, body))
+	return data.Bytes(), append(wantReply, frame(t, resultFrame, want.Append(nil))...)
+}
+
+var errDecisionUnavailable = errors.New("decision unavailable")
+
 func TestFollowerDecisionError(t *testing.T) {
 	h := Handover{Token: Token{7}, Timeout: time.Second}
-	storageErr := errors.New("decision unavailable")
 	for _, tc := range []struct {
 		name   string
 		result Result
 		err    error
 		want   error
 	}{
-		{"storage", Result{Token: h.Token, Outcome: OutcomeCancelled}, storageErr, storageErr},
+		{"storage", Result{Token: h.Token, Outcome: OutcomeCancelled}, errDecisionUnavailable, errDecisionUnavailable},
 		{"wrong token", Result{Token: Token{8}, Outcome: OutcomeCommitted, NewEpoch: 1}, nil, ErrInvalid},
 		{"unknown outcome", Result{Token: h.Token, Outcome: 99}, nil, ErrInvalid},
 		{"missing epoch", Result{Token: h.Token, Outcome: OutcomeCommitted}, nil, ErrInvalid},
