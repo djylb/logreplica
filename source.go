@@ -53,17 +53,18 @@ type SourceConfig[P comparable] struct {
 
 // Source serves multiple independent peers over a common commit log.
 type Source[P comparable, T any] struct {
-	log     *Log[T]
-	export  Export
-	c       SourceConfig[P]
-	mu      sync.Mutex
-	subs    map[P]*subscription
-	stopped bool
+	log    *Log[T]
+	export Export
+	c      SourceConfig[P]
+	mu     sync.Mutex
+	subs   map[P]*subscription
 }
 type subscription struct {
+	expired  func() error
 	cancel   context.CancelCauseFunc
 	check    func() error
 	done     chan struct{}
+	next     *subscription // Sole replacement waiting for done, protected by Source.mu.
 	commands chan *command
 	mu       sync.Mutex
 	pending  *command
@@ -80,8 +81,15 @@ type command struct {
 	result  chan Result
 }
 
-func newSubscription(cancel context.CancelCauseFunc, check func() error) *subscription {
-	return &subscription{cancel: cancel, check: check, done: make(chan struct{}), commands: make(chan *command, 1)}
+func newSubscription(ctx context.Context, cancel context.CancelCauseFunc, check func() error) *subscription {
+	return &subscription{
+		expired: ctx.Err, cancel: cancel, check: check,
+		done: make(chan struct{}), commands: make(chan *command, 1),
+	}
+}
+
+func (s *subscription) active() bool {
+	return s != nil && s.expired() == nil
 }
 
 // NewSource connects bounded history to its consistent image exporter.
@@ -103,9 +111,11 @@ func NewSource[P comparable, T any](log *Log[T], export Export, c SourceConfig[P
 func (src *Source[P, T]) Stop() {
 	src.mu.Lock()
 	defer src.mu.Unlock()
-	src.stopped = true
 	for _, s := range src.subs {
 		s.cancel(ErrClosed)
+		if s.next != nil {
+			s.next.cancel(ErrClosed)
+		}
 	}
 	src.subs = nil
 }
@@ -115,7 +125,9 @@ func (src *Source[P, T]) Recheck() {
 	src.mu.Lock()
 	subs := make([]*subscription, 0, len(src.subs))
 	for _, s := range src.subs {
-		subs = append(subs, s)
+		if s.active() {
+			subs = append(subs, s)
+		}
 	}
 	src.mu.Unlock()
 	for _, s := range subs {
@@ -148,6 +160,9 @@ func (src *Source[P, T]) Status() []PeerStatus[P] {
 	defer src.mu.Unlock()
 	out := make([]PeerStatus[P], 0, len(src.subs))
 	for p, s := range src.subs {
+		if !s.active() {
+			continue
+		}
 		s.mu.Lock()
 		out = append(out, PeerStatus[P]{p, s.acked, s.lag(src.c.Clock.Now()), s.lastAck})
 		s.mu.Unlock()
@@ -221,12 +236,12 @@ func (w checkedWriter) Write(b []byte) (int, error) {
 func (src *Source[P, T]) Serve(ctx context.Context, peer P, stream Subscription) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	sub := newSubscription(ctx, cancel, stream.Check)
+	defer src.detach(peer, sub)
 	closeStream := stream.closer(ctx)
 	defer closeStream()
 	stop := context.AfterFunc(ctx, closeStream)
 	defer stop()
-	sub := newSubscription(cancel, stream.Check)
-	defer close(sub.done)
 	timer := func() timeshim.Timer {
 		return src.c.Clock.AfterFunc(src.c.WriteTimeout, func() { cancel(errWriteStalled) })
 	}
@@ -239,10 +254,9 @@ func (src *Source[P, T]) Serve(ctx context.Context, peer P, stream Subscription)
 		}
 		return nil
 	}
-	if err := src.attach(peer, sub, check); err != nil {
+	if err := src.attach(ctx, peer, sub, check); err != nil {
 		return stream.reject(err, timer)
 	}
-	defer src.detach(peer, sub)
 	if err := check(); err != nil {
 		return stream.reject(err, timer)
 	}
@@ -268,7 +282,14 @@ func (src *Source[P, T]) Serve(ctx context.Context, peer P, stream Subscription)
 func (src *Source[P, T]) detach(peer P, sub *subscription) {
 	src.mu.Lock()
 	defer src.mu.Unlock()
-	if src.subs[peer] == sub {
+	close(sub.done)
+	current := src.subs[peer]
+	switch {
+	case current != nil && current.next == sub:
+		current.next = nil
+	case current == sub && sub.next.active():
+		src.subs[peer] = sub.next
+	case current == sub:
 		delete(src.subs, peer)
 	}
 }
@@ -306,23 +327,38 @@ func (s Subscription) reject(err error, timer func() timeshim.Timer) error {
 	}
 	return err
 }
-func (src *Source[P, T]) attach(peer P, sub *subscription, check func() error) error {
+func (src *Source[P, T]) attach(ctx context.Context, peer P, sub *subscription, check func() error) error {
 	if err := check(); err != nil {
 		return err
 	}
 	src.mu.Lock()
-	if src.stopped {
+	if src.subs == nil {
 		src.mu.Unlock()
 		return ErrClosed
 	}
-	old := src.subs[peer]
-	src.subs[peer] = sub
-	src.mu.Unlock()
-	if old != nil {
-		old.cancel(ErrDisconnected)
-		<-old.done
+	if err := context.Cause(ctx); err != nil {
+		src.mu.Unlock()
+		return err
 	}
-	return nil
+	old := src.subs[peer]
+	if old == nil {
+		src.subs[peer] = sub
+		src.mu.Unlock()
+		return nil
+	}
+	// Keep the original owner until detach closes done. Superseding a
+	// waiter must never let the next stream bypass that owner's cleanup.
+	old.cancel(ErrDisconnected)
+	if old.next != nil {
+		old.next.cancel(ErrDisconnected)
+	}
+	old.next = sub
+	src.mu.Unlock()
+	select {
+	case <-ctx.Done():
+	case <-old.done:
+	}
+	return context.Cause(ctx)
 }
 func (src *Source[P, T]) snapshot(ctx context.Context, w io.Writer, sub *subscription) (*Cursor[T], uint64, error) {
 	if src.export == nil {
@@ -467,7 +503,7 @@ func (src *Source[P, T]) command(ctx context.Context, peer P, h Handover, abort 
 	src.mu.Lock()
 	s := src.subs[peer]
 	src.mu.Unlock()
-	if s == nil {
+	if !s.active() {
 		return Result{}, ErrDisconnected
 	}
 	c := command{h: h, expired: ctx.Err, abort: abort, result: make(chan Result, 1)}
