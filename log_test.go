@@ -47,7 +47,7 @@ func TestSnapshotPin(t *testing.T) {
 }
 func TestLogLifecycle(t *testing.T) {
 	l := NewLog(BytesCodec{}, LogConfig{Last: 7, Budget: 64})
-	c, err := l.Subscribe(7)
+	c, err := l.Subscribe(Position{LSN: 7})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,15 +68,17 @@ func TestLogLifecycle(t *testing.T) {
 	if len(rs) != 1 || rs[0].LSN != 9 || last != 9 {
 		t.Fatal(rs, last)
 	}
-	c, err = l.Subscribe(9)
+	c, err = l.Subscribe(Position{LSN: 9})
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.Reset(9)
+	if err = l.Reset(Position{LSN: 9, Epoch: 1}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = c.Next(t.Context()); !errors.Is(err, ErrHistory) {
 		t.Fatal(err)
 	}
-	c, err = l.Subscribe(9)
+	c, err = l.Subscribe(Position{LSN: 9, Epoch: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,8 +89,11 @@ func TestLogLifecycle(t *testing.T) {
 	if !errors.Is(<-done, ErrClosed) || !errors.Is(l.Append(Record[[]byte]{LSN: 10}), ErrClosed) {
 		t.Fatal("close")
 	}
-	l = NewLog(BytesCodec{}, LogConfig{Last: math.MaxUint64, Budget: 0})
-	c, err = l.Subscribe(math.MaxUint64)
+}
+
+func TestExhaustedLog(t *testing.T) {
+	l := NewLog(BytesCodec{}, LogConfig{Last: math.MaxUint64, Budget: 0})
+	c, err := l.Subscribe(Position{LSN: math.MaxUint64})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +109,7 @@ func TestSnapshotFailureReleasesPin(t *testing.T) {
 	}
 	appendRow(t, l, 1, nil)
 	appendRow(t, l, 2, nil)
-	if _, err = l.Subscribe(0); !errors.Is(err, ErrHistory) {
+	if _, err = l.Subscribe(Position{LSN: 0}); !errors.Is(err, ErrHistory) {
 		t.Fatal(err)
 	}
 }

@@ -43,12 +43,12 @@ func TestRestartFromDurableCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = root.Close() }()
-	log := NewLog(BytesCodec{}, LogConfig{Last: 3, Budget: 0})
+	log := NewLog(BytesCodec{}, LogConfig{Last: 3, Epoch: 1})
 	snapshots := 0
 	src := NewSource(log, func(_ context.Context, w io.Writer) (Position, error) {
 		snapshots++
 		snap := state{Position{3, 1}, "initial"}
-		if err := log.Append(Record[[]byte]{LSN: 4, Rows: [][]byte{[]byte("-four")}}); err != nil {
+		if err := log.Append(Record[[]byte]{LSN: 4, Epoch: 1, Rows: [][]byte{[]byte("-four")}}); err != nil {
 			return Position{}, err
 		}
 		return snap.Position, json.NewEncoder(w).Encode(snap)
@@ -58,7 +58,9 @@ func TestRestartFromDurableCursor(t *testing.T) {
 		value      string
 	}{{0, 4, "initial-four"}, {5, 5, "initial-four-five"}} {
 		if step.from != 0 {
-			appendRow(t, log, 5, []byte("-five"))
+			if err := log.Append(Record[[]byte]{LSN: 5, Epoch: 1, Rows: [][]byte{[]byte("-five")}}); err != nil {
+				t.Fatal(err)
+			}
 		}
 		runConnection(ctx, t, src, dir, step.from, step.last)
 		b, err := root.ReadFile("replica.json")
@@ -106,8 +108,12 @@ func runReplica(t *testing.T, dir string) {
 			cancel()
 		}
 	}})
-	epoch, err := f.Run(ctx, func(_ context.Context, from uint64) (io.ReadWriteCloser, error) {
-		if writeErr := binary.Write(os.Stdout, binary.BigEndian, from); writeErr != nil {
+	epoch, err := f.Run(ctx, func(_ context.Context, after *Position) (io.ReadWriteCloser, error) {
+		var req [3]uint64
+		if after != nil {
+			req = [3]uint64{1, after.LSN, after.Epoch}
+		}
+		if writeErr := binary.Write(os.Stdout, binary.BigEndian, req); writeErr != nil {
 			return nil, writeErr
 		}
 		return pipes{io.NopCloser(bufio.NewReader(os.Stdin)), os.Stdout}, nil
@@ -147,14 +153,11 @@ func runConnection(ctx context.Context, t *testing.T, src *Source[string, []byte
 			t.Errorf("replica: %v, %s", waitErr, &stderr)
 		}
 	}()
-	var from uint64
-	if readErr := binary.Read(out, binary.BigEndian, &from); readErr != nil || from != wantFrom {
-		t.Fatalf("resume %d, want %d: %v", from, wantFrom, readErr)
-	}
+	after := readResume(t, out, wantFrom)
 	ready := make(chan struct{})
 	served := make(chan error, 1)
 	go func() {
-		served <- src.Serve(ctx, "replica", Subscription{ReadWriteCloser: pipes{out, in}, From: from, Ready: func() error { close(ready); return nil }})
+		served <- src.Serve(ctx, "replica", Subscription{ReadWriteCloser: pipes{out, in}, After: after, Ready: func() error { close(ready); return nil }})
 	}()
 	select {
 	case <-ready:
@@ -170,4 +173,20 @@ func runConnection(ctx context.Context, t *testing.T, src *Source[string, []byte
 	if serveErr := <-served; !errors.Is(serveErr, io.EOF) {
 		t.Error(serveErr)
 	}
+}
+
+func readResume(t *testing.T, out io.Reader, wantFrom uint64) *Position {
+	t.Helper()
+	var resume, want [3]uint64
+	var after *Position
+	if wantFrom > 0 {
+		want = [3]uint64{1, wantFrom - 1, 1}
+	}
+	if readErr := binary.Read(out, binary.BigEndian, &resume); readErr != nil || resume != want {
+		t.Fatalf("resume %v, want %v: %v", resume, want, readErr)
+	}
+	if resume[0] != 0 {
+		after = &Position{LSN: resume[1], Epoch: resume[2]}
+	}
+	return after
 }

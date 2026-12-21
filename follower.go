@@ -26,9 +26,10 @@ type Sink[T any] interface {
 	Apply(ctx context.Context, records []Record[T]) error
 }
 
-// Open negotiates from (the next needed LSN, zero for a snapshot). Return
-// ErrSchema for an incompatible peer. The stream's Close must interrupt I/O.
-type Open func(ctx context.Context, from uint64) (io.ReadWriteCloser, error)
+// Open conveys the durable position unchanged to Subscription.After.
+// Nil requests an image, including when the sink's LSN is zero.
+// Return ErrSchema for an incompatible peer. Close must interrupt I/O.
+type Open func(ctx context.Context, after *Position) (io.ReadWriteCloser, error)
 
 // State reports the current phase of Run.
 type State string
@@ -123,14 +124,15 @@ type FollowerConfig struct {
 
 // Follower owns one replica session and its retry schedule.
 type Follower[T any] struct {
-	sink     Sink[T]
-	codec    Codec[T]
-	kick     chan struct{}
-	st       Status
-	c        FollowerConfig
-	mu       sync.Mutex
-	running  atomic.Bool
-	promoted uint64
+	sink           Sink[T]
+	codec          Codec[T]
+	kick           chan struct{}
+	st             Status
+	c              FollowerConfig
+	mu             sync.Mutex
+	running        atomic.Bool
+	snapshotNeeded bool
+	promoted       uint64
 }
 
 // NewFollower starts with the durable position supplied by sink.
@@ -205,15 +207,16 @@ func (f *Follower[T]) Run(ctx context.Context, open Open) (uint64, error) {
 	}
 	defer f.running.Store(false)
 	defer func() { f.set(func(s *Status) { s.State = StateStopped }); f.observe(nil) }()
-	snapshotNeeded := false
 	retry := backoff.New(backoff.Config{Initial: f.c.RetryMin, Max: f.c.RetryMax}, f.c.Rand)
 	for f.promoted == 0 && ctx.Err() == nil {
-		got, err := f.once(ctx, open, snapshotNeeded)
+		got, err := f.once(ctx, open)
 		if ctx.Err() != nil || f.promoted != 0 {
 			break
 		}
 		if got {
-			snapshotNeeded = errors.Is(err, ErrTooLarge)
+			if errors.Is(err, ErrTooLarge) {
+				f.snapshotNeeded = true
+			}
 			retry.Reset()
 		}
 		var wait time.Duration
@@ -238,16 +241,18 @@ func (f *Follower[T]) Run(ctx context.Context, open Open) (uint64, error) {
 	}
 	return 0, ctx.Err()
 }
-func (f *Follower[T]) once(ctx context.Context, open Open, snapshotNeeded bool) (bool, error) {
+func (f *Follower[T]) once(ctx context.Context, open Open) (bool, error) {
 	pos := f.sink.Position()
-	from := uint64(0)
-	if pos.LSN != 0 && !snapshotNeeded {
+	f.set(func(s *Status) { s.AppliedLSN, s.Epoch = pos.LSN, pos.Epoch })
+	var after *Position
+	if pos.LSN != 0 && !f.snapshotNeeded {
 		if pos.LSN == math.MaxUint64 {
 			return false, ErrOrder
 		}
-		from = pos.LSN + 1
+		request := pos
+		after = &request
 	}
-	st, err := open(ctx, from)
+	st, err := open(ctx, after)
 	if err != nil {
 		return false, err
 	}
@@ -295,6 +300,9 @@ func (r *replay[T]) read(ctx context.Context) error {
 	for {
 		k, b, err := readFrame(r.rd)
 		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
 			return err
 		}
 		r.seen()
@@ -357,6 +365,7 @@ func (r *replay[T]) snapshot(ctx context.Context, b []byte) error {
 	if !image.verified {
 		return ErrMalformed
 	}
+	r.f.snapshotNeeded = false
 	r.pos = image.pos
 	r.f.set(func(s *Status) { s.State = StateStreaming; s.AppliedLSN, s.Epoch = r.pos.LSN, r.pos.Epoch })
 	return r.ack()
@@ -405,6 +414,9 @@ func (f *Follower[T]) handover(ctx context.Context, st io.Writer, k byte, b []by
 	if res.Outcome == OutcomeCommitted {
 		f.promoted = res.NewEpoch
 	}
+	if k == abortFrame {
+		return writeFrame(st, abortResultFrame, res.Append(nil))
+	}
 	return writeFrame(st, resultFrame, res.Append(nil))
 }
 
@@ -420,6 +432,9 @@ func (f *Follower[T]) decideHandover(ctx context.Context, req HandoverRequest, p
 	h := req.Handover
 	fresh, err := f.c.ClaimToken(ctx, h.Token)
 	if err != nil {
+		return Result{}, err
+	}
+	if err := ctx.Err(); err != nil {
 		return Result{}, err
 	}
 	res := Result{Token: h.Token}

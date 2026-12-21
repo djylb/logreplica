@@ -26,7 +26,7 @@ func TestReplaceRevokeAndStop(t *testing.T) {
 			a, b := net.Pipe()
 			done := make(chan error, 1)
 			go func() {
-				done <- src.Serve(t.Context(), "peer", Subscription{ReadWriteCloser: a, From: 4, Check: check})
+				done <- src.Serve(t.Context(), "peer", Subscription{ReadWriteCloser: a, After: &Position{LSN: 3}, Check: check})
 			}()
 			synctest.Wait()
 			return b, done
@@ -67,7 +67,9 @@ func TestSourceAckAndLag(t *testing.T) {
 		a, b := net.Pipe()
 		defer func() { _ = b.Close() }()
 		done := make(chan error, 1)
-		go func() { done <- src.Serve(t.Context(), "p", Subscription{ReadWriteCloser: a, From: 1}) }()
+		go func() {
+			done <- src.Serve(t.Context(), "p", Subscription{ReadWriteCloser: a, After: &Position{LSN: 0}})
+		}()
 		r := bufio.NewReader(b)
 		k, _, err := readFrame(r)
 		if err != nil || k != recordFrame {
@@ -96,7 +98,7 @@ func TestSourceAckAndLag(t *testing.T) {
 }
 func TestSnapshotAckAndStall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		src := NewSource(NewLog(BytesCodec{}, LogConfig{Last: 4, Budget: 0}), func(_ context.Context, w io.Writer) (Position, error) {
+		src := NewSource(NewLog(BytesCodec{}, LogConfig{Last: 4, Epoch: 1}), func(_ context.Context, w io.Writer) (Position, error) {
 			_, err := io.WriteString(w, "image")
 			return Position{4, 1}, err
 		}, SourceConfig[int]{WriteTimeout: time.Second})
@@ -138,7 +140,7 @@ func TestHandoverBarrier(t *testing.T) {
 		a, b := net.Pipe()
 		defer func() { _ = b.Close() }()
 		done := make(chan error, 1)
-		go func() { done <- src.Serve(t.Context(), 7, Subscription{ReadWriteCloser: a, From: 1}) }()
+		go func() { done <- src.Serve(t.Context(), 7, Subscription{ReadWriteCloser: a, After: &Position{LSN: 0}}) }()
 		synctest.Wait()
 		h := Handover{LSN: 1, Epoch: 2, Timeout: time.Second, Token: Token{42}}
 		type outcome struct {
@@ -212,7 +214,7 @@ func TestFollowerRetry(t *testing.T) {
 		done := make(chan error, 1)
 		go func() {
 			i := 0
-			_, err := f.Run(ctx, func(context.Context, uint64) (io.ReadWriteCloser, error) {
+			_, err := f.Run(ctx, func(context.Context, *Position) (io.ReadWriteCloser, error) {
 				tries <- time.Now()
 				i++
 				switch i {
@@ -262,7 +264,7 @@ func TestLostPromotionResult(t *testing.T) {
 	calls := 0
 	f := NewFollower(new(testSink), BytesCodec{}, FollowerConfig{Promote: func(context.Context, Handover) (uint64, error) { calls++; return 7, nil }})
 	data := frame(t, handoverFrame, h.Append(nil))
-	open := func(context.Context, uint64) (io.ReadWriteCloser, error) {
+	open := func(context.Context, *Position) (io.ReadWriteCloser, error) {
 		return &script{Reader: bytes.NewReader(data), Writer: errorWriter{}}, nil
 	}
 	for range 2 {
@@ -286,7 +288,11 @@ func TestAbortAcrossReconnect(t *testing.T) {
 		k    byte
 	}{{token[:], 4, abortFrame}, {h.Append(nil), 1, handoverFrame}} {
 		reply, err := input(t, f, frame(t, tc.k, tc.b))
-		if !errors.Is(err, io.EOF) || !bytes.Equal(reply, frame(t, resultFrame, Result{Token: token, Outcome: tc.code}.Append(nil))) {
+		replyKind := resultFrame
+		if tc.k == abortFrame {
+			replyKind = abortResultFrame
+		}
+		if !errors.Is(err, io.EOF) || !bytes.Equal(reply, frame(t, replyKind, Result{Token: token, Outcome: tc.code}.Append(nil))) {
 			t.Fatal(reply, err)
 		}
 	}
@@ -302,11 +308,13 @@ func TestOversizedRowUsesSnapshot(t *testing.T) {
 		s := &testSink{state: state{Position{1, 0}, initialValue}}
 		a, b := net.Pipe()
 		done := make(chan error, 1)
-		go func() { done <- src.Serve(t.Context(), "p", Subscription{ReadWriteCloser: a, From: 2}) }()
+		go func() {
+			done <- src.Serve(t.Context(), "p", Subscription{ReadWriteCloser: a, After: &Position{LSN: 1}})
+		}()
 		f := NewFollower(s, BytesCodec{}, FollowerConfig{})
 		fDone := make(chan error, 1)
 		go func() {
-			_, err := f.once(t.Context(), func(context.Context, uint64) (io.ReadWriteCloser, error) { return b, nil }, false)
+			_, err := f.once(t.Context(), func(context.Context, *Position) (io.ReadWriteCloser, error) { return b, nil })
 			fDone <- err
 		}()
 		synctest.Wait()
@@ -353,14 +361,18 @@ func TestAckCoalescing(t *testing.T) {
 func TestRetryUnrepresentableRecordWithSnapshot(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var record bytes.Buffer
-		if err := writeRecord(&record, Record[[]byte]{LSN: 4, Rows: [][]byte{[]byte("too big")}}, BytesCodec{}, 1024); err != nil {
+		if err := writeRecord(&record, Record[[]byte]{LSN: 4, Rows: [][]byte{[]byte("too big")}}, BytesCodec{}); err != nil {
 			t.Fatal(err)
 		}
 		f := NewFollower(&testSink{state: state{Position{3, 1}, initialValue}}, BytesCodec{}, FollowerConfig{MaxRecordBytes: 1})
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		var from []uint64
-		_, err := f.Run(ctx, func(_ context.Context, n uint64) (io.ReadWriteCloser, error) {
+		_, err := f.Run(ctx, func(_ context.Context, after *Position) (io.ReadWriteCloser, error) {
+			var n uint64
+			if after != nil {
+				n = after.LSN + 1
+			}
 			from = append(from, n)
 			if len(from) == 2 {
 				cancel()
@@ -394,7 +406,8 @@ func TestPinLossAbortsStreamingImport(t *testing.T) {
 	go func() { done <- src.Serve(ctx, 1, Subscription{ReadWriteCloser: a}) }()
 	sink := &testSink{state: state{Position{1, 1}, initialValue}}
 	f := NewFollower(sink, BytesCodec{}, FollowerConfig{})
-	_, err := f.once(ctx, func(context.Context, uint64) (io.ReadWriteCloser, error) { return b, nil }, true)
+	f.snapshotNeeded = true
+	_, err := f.once(ctx, func(context.Context, *Position) (io.ReadWriteCloser, error) { return b, nil })
 	if !errors.Is(err, io.ErrUnexpectedEOF) || !errors.Is(<-done, ErrHistory) || sink.Value != initialValue {
 		t.Fatal(sink.state, err)
 	}
@@ -534,13 +547,17 @@ func durableDecisionInput(t *testing.T, sink *testSink, wantPos Position, kind b
 	var data bytes.Buffer
 	var wantReply []byte
 	if sink.Position() != wantPos {
-		if err := writeRecord(&data, Record[[]byte]{LSN: wantPos.LSN, Epoch: wantPos.Epoch}, BytesCodec{}, 128); err != nil {
+		if err := writeRecord(&data, Record[[]byte]{LSN: wantPos.LSN, Epoch: wantPos.Epoch}, BytesCodec{}); err != nil {
 			t.Fatal(err)
 		}
 		wantReply = frame(t, ackFrame, numbers(nil, wantPos.LSN))
 	}
 	data.Write(frame(t, kind, body))
-	return data.Bytes(), append(wantReply, frame(t, resultFrame, want.Append(nil))...)
+	replyKind := resultFrame
+	if kind == abortFrame {
+		replyKind = abortResultFrame
+	}
+	return data.Bytes(), append(wantReply, frame(t, replyKind, want.Append(nil))...)
 }
 
 var errDecisionUnavailable = errors.New("decision unavailable")

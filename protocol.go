@@ -28,6 +28,7 @@ const (
 	abortFrame          byte = 7
 	ackFrame            byte = 16
 	resultFrame         byte = 17
+	abortResultFrame    byte = 18
 )
 
 func numbers(b []byte, values ...uint64) []byte {
@@ -58,6 +59,10 @@ func writeFrame(w io.Writer, kind byte, b []byte) error {
 	frame = binary.AppendUvarint(frame, uint64(len(b))+1)
 	frame = append(frame, kind)
 	frame = append(frame, b...)
+	return writeFull(w, frame)
+}
+
+func writeFull(w io.Writer, frame []byte) error {
 	n, err := w.Write(frame)
 	if err == nil && n != len(frame) {
 		return io.ErrShortWrite
@@ -102,14 +107,20 @@ func readFrame(r *bufio.Reader) (byte, []byte, error) {
 	}
 	b := make([]byte, n)
 	_, err = io.ReadFull(r, b)
+	if errors.Is(err, io.EOF) {
+		return 0, nil, io.ErrUnexpectedEOF
+	}
 	return b[0], b[1:], err
 }
 
-// writeRecord groups whole encoded rows. Validate sizes before emitting the first
-// fragment so a single row exceeding the frame limit can fall back to a snapshot.
-func writeRecord[T any](w io.Writer, rec Record[T], codec Codec[T], limit int64) error {
-	const headerRoom = 64
-	const room = frameMax - headerRoom
+const headerRoom = 64
+const room = frameMax - headerRoom
+
+// Check replay eligibility before emitting the first fragment.
+func checkRecord[T any](rec Record[T], schema uint64, codec Codec[T], limit int64) error {
+	if rec.Schema != schema {
+		return ErrSchema
+	}
 	var total int64
 	for _, r := range rec.Rows {
 		n := codec.Size(r)
@@ -121,17 +132,26 @@ func writeRecord[T any](w io.Writer, rec Record[T], codec Codec[T], limit int64)
 		}
 		total += int64(n)
 	}
+	return nil
+}
+
+// writeRecord groups whole encoded rows after checkRecord succeeds.
+func writeRecord[T any](w io.Writer, rec Record[T], codec Codec[T]) error {
+	const prefix = binary.MaxVarintLen64
 	for rows := rec.Rows; ; {
 		count, size := 0, 0
 		for _, r := range rows {
 			n := codec.Size(r)
+			if n <= 0 || n > room {
+				return ErrMalformed
+			}
 			if size+n > room {
 				break
 			}
 			size += n
 			count++
 		}
-		b := numbers(make([]byte, 0, size+headerRoom), rec.LSN, rec.Epoch, rec.Rev, rec.Schema)
+		b := numbers(make([]byte, prefix, prefix+size+headerRoom), uint64(recordFrame), rec.LSN, rec.Epoch, rec.Rev, rec.Schema)
 		more := count < len(rows)
 		if more {
 			b = append(b, 1)
@@ -142,7 +162,14 @@ func writeRecord[T any](w io.Writer, rec Record[T], codec Codec[T], limit int64)
 		for _, r := range rows[:count] {
 			b = codec.Append(b, r)
 		}
-		if err := writeFrame(w, recordFrame, b); err != nil {
+		// Fill the reserved prefix from the right to avoid copying the rows.
+		length := len(b[prefix:])
+		if length > frameMax {
+			return ErrTooLarge
+		}
+		start := prefix - varintSize(length)
+		binary.PutUvarint(b[start:prefix], uint64(length))
+		if err := writeFull(w, b[start:]); err != nil {
 			return err
 		}
 		if !more {
@@ -319,8 +346,12 @@ type BytesCodec struct{}
 
 // Size returns the length of the prefix and payload.
 func (BytesCodec) Size(row []byte) int {
+	return varintSize(len(row)) + len(row)
+}
+
+func varintSize(n int) int {
 	const varintBits = 7
-	return max(1, (bits.Len(uint(len(row)))+varintBits-1)/varintBits) + len(row)
+	return max(1, (bits.Len(uint(n))+varintBits-1)/varintBits)
 }
 
 // Append appends one length-prefixed row.

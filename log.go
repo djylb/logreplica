@@ -24,7 +24,8 @@ var (
 	ErrInvalid      = errors.New("logreplica: invalid argument")
 )
 
-// Position describes the same committed view as the image bytes.
+// Position identifies a committed view within one dataset. Persist the
+// monotonically increasing epoch with the LSN. Zero is a valid initial epoch.
 type Position struct {
 	LSN   uint64 `json:"lsn"`
 	Epoch uint64 `json:"epoch"`
@@ -59,6 +60,7 @@ type Log[T any] struct {
 	codec              Codec[T]
 	entries            []entry[T]
 	last, bytes, limit uint64
+	baseEpoch          uint64 // epoch immediately before the retained suffix
 	pins               map[*pin]struct{}
 	notify             chan struct{}
 	generation         uint64
@@ -77,6 +79,8 @@ type pin struct {
 type LogConfig struct {
 	// Last is the newest durable LSN; the first Append must be Last+1.
 	Last uint64
+	// Epoch is the epoch at Last. Use a distinct epoch for each lineage.
+	Epoch uint64
 	// Budget is the retained history in encoded bytes (default 64 MiB for
 	// zero or negative).
 	Budget int64
@@ -90,7 +94,7 @@ func NewLog[T any](codec Codec[T], c LogConfig) *Log[T] {
 	}
 	ready := make(chan struct{})
 	close(ready)
-	return &Log[T]{immediate: ready, last: last, limit: uint64(budget), codec: codec, notify: make(chan struct{}), pins: make(map[*pin]struct{})}
+	return &Log[T]{immediate: ready, last: last, baseEpoch: c.Epoch, limit: uint64(budget), codec: codec, notify: make(chan struct{}), pins: make(map[*pin]struct{})}
 }
 func (l *Log[T]) wake() { close(l.notify); l.notify = make(chan struct{}) }
 func (l *Log[T]) makeRoom(size uint64) {
@@ -104,13 +108,22 @@ func (l *Log[T]) makeRoom(size uint64) {
 				p.broken = true
 			}
 		}
+		l.baseEpoch = e.rec.Epoch
 		l.bytes -= e.size
 		l.entries[0] = entry[T]{}
 		l.entries = l.entries[1:]
 	}
 }
 
-// Append publishes one commit. An oversized commit advances the log and
+// epochAt returns the epoch after n retained entries with l.mu held.
+func (l *Log[T]) epochAt(n uint64) uint64 {
+	if n == 0 {
+		return l.baseEpoch
+	}
+	return l.entries[n-1].rec.Epoch
+}
+
+// Append publishes one commit in the same or a later epoch. An oversized commit advances the log and
 // invalidates lagging cursors, forcing them to start from a fresh snapshot.
 func (l *Log[T]) Append(rec Record[T]) error {
 	const recordOverhead = 32
@@ -131,11 +144,12 @@ func (l *Log[T]) Append(rec Record[T]) error {
 	if l.closed {
 		return ErrClosed
 	}
-	if rec.LSN == 0 || rec.LSN != l.last+1 {
+	if rec.LSN == 0 || rec.LSN != l.last+1 || rec.Epoch < l.epochAt(uint64(len(l.entries))) {
 		return ErrOrder
 	}
 	l.last = rec.LSN
 	if size > l.limit {
+		l.baseEpoch = rec.Epoch
 		l.entries = nil
 		l.bytes = 0
 		for p := range l.pins {
@@ -151,17 +165,25 @@ func (l *Log[T]) Append(rec Record[T]) error {
 }
 
 // Reset discards history and invalidates existing cursors after a change of lineage.
-func (l *Log[T]) Reset(last uint64) {
+// The replacement must have a strictly newer durable epoch.
+func (l *Log[T]) Reset(pos Position) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.closed {
+		return ErrClosed
+	}
+	if pos.Epoch <= l.epochAt(uint64(len(l.entries))) {
+		return ErrOrder
+	}
 	l.entries = nil
 	l.bytes = 0
-	l.last = last
+	l.last, l.baseEpoch = pos.LSN, pos.Epoch
 	l.generation++
 	for p := range l.pins {
 		p.broken = true
 	}
 	l.wake()
+	return nil
 }
 
 // Close wakes subscribers and permanently stops new operations.
@@ -183,11 +205,13 @@ func (l *Log[T]) Last() uint64 { l.mu.Lock(); defer l.mu.Unlock(); return l.last
 func (l *Log[T]) Tail(after uint64) ([]Record[T], uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	var recs []Record[T]
-	for _, e := range l.entries {
-		if e.rec.LSN > after {
-			recs = append(recs, e.rec)
-		}
+	if after >= l.last || len(l.entries) == 0 {
+		return nil, l.last
+	}
+	n := min(l.last-after, uint64(len(l.entries)))
+	recs := make([]Record[T], n)
+	for i, e := range l.entries[len(l.entries)-len(recs):] {
+		recs[i] = e.rec
 	}
 	return recs, l.last
 }
@@ -198,20 +222,27 @@ type Cursor[T any] struct {
 	after, generation uint64
 }
 
-// Subscribe starts strictly after the supplied durable position.
-func (l *Log[T]) Subscribe(after uint64) (*Cursor[T], error) {
+// Subscribe starts strictly after the supplied durable position. Missing
+// history or a mismatched epoch at that LSN returns ErrHistory.
+func (l *Log[T]) Subscribe(after Position) (*Cursor[T], error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.subscribe(after)
 }
-func (l *Log[T]) subscribe(after uint64) (*Cursor[T], error) {
+
+// Check the predecessor and capture the generation under the same lock.
+func (l *Log[T]) subscribe(after Position) (*Cursor[T], error) {
 	if l.closed {
 		return nil, ErrClosed
 	}
-	if after > l.last || l.last-after > uint64(len(l.entries)) {
+	if after.LSN > l.last || l.last-after.LSN > uint64(len(l.entries)) {
 		return nil, ErrHistory
 	}
-	return &Cursor[T]{l, after, l.generation}, nil
+	n := uint64(len(l.entries)) - (l.last - after.LSN)
+	if l.epochAt(n) != after.Epoch {
+		return nil, ErrHistory
+	}
+	return &Cursor[T]{l, after.LSN, l.generation}, nil
 }
 
 // Snapshot pins recent commits during export, then subscribes at the image cursor.
@@ -233,15 +264,15 @@ func (l *Log[T]) Snapshot(ctx context.Context, w io.Writer, export Export) (Posi
 	if err != nil {
 		return pos, nil, err
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return pos, nil, ctxErr
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if p.broken {
 		return pos, nil, ErrHistory
 	}
-	c, err := l.subscribe(pos.LSN)
+	c, err := l.subscribe(pos)
 	return pos, c, err
 }
 

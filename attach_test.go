@@ -59,7 +59,7 @@ func TestAttachWaitingForPredecessor(t *testing.T) {
 				defer cancel(nil)
 				checks := 0
 				_, done := startAttach(ctx, t, src, Subscription{
-					From:  4,
+					After: &Position{LSN: 3},
 					Check: func() error { checks++; return nil },
 					Ready: func() error { t.Error("abandoned stream admitted"); return nil },
 				})
@@ -104,13 +104,13 @@ func TestAttachConcurrentReplacement(t *testing.T) {
 		cleanup := make(chan struct{})
 		var rejected error
 		_, loser := startAttach(t.Context(), t, src, Subscription{
-			From:     4,
+			After:    &Position{LSN: 3},
 			Ready:    func() error { t.Error("superseded stream admitted"); return nil },
 			OnReject: func(err error) { rejected = err; <-cleanup },
 		})
 		ready := false
 		_, winner := startAttach(t.Context(), t, src, Subscription{
-			From: 4, Ready: func() error { ready = true; return nil },
+			After: &Position{LSN: 3}, Ready: func() error { ready = true; return nil },
 		})
 		if !errors.Is(rejected, ErrDisconnected) || ready {
 			t.Errorf("before predecessor exit: rejection %v, ready %v", rejected, ready)

@@ -72,7 +72,7 @@ func input(t *testing.T, f *Follower[[]byte], data []byte) ([]byte, error) {
 	t.Helper()
 	var replies bytes.Buffer
 	st := &script{Reader: bytes.NewReader(data), Writer: &replies}
-	_, err := f.once(t.Context(), func(context.Context, uint64) (io.ReadWriteCloser, error) { return st, nil }, false)
+	_, err := f.once(t.Context(), func(context.Context, *Position) (io.ReadWriteCloser, error) { return st, nil })
 	if !st.closed {
 		t.Fatal("stream leaked")
 	}
@@ -121,7 +121,7 @@ func TestPartialRecords(t *testing.T) {
 	row := bytes.Repeat([]byte{42}, frameMax/2)
 	rec := Record[[]byte]{LSN: 1, Epoch: 2, Rows: [][]byte{row, row}}
 	var full bytes.Buffer
-	if err := writeRecord(&full, rec, BytesCodec{}, 2*frameMax); err != nil {
+	if err := writeRecord(&full, rec, BytesCodec{}); err != nil {
 		t.Fatal(err)
 	}
 	rd := bufio.NewReader(bytes.NewReader(full.Bytes()))
@@ -178,7 +178,7 @@ func TestFrameBounds(t *testing.T) {
 func TestFailedTransactionHasNoAck(t *testing.T) {
 	s := &testSink{save: func(state) error { return io.ErrClosedPipe }}
 	var w bytes.Buffer
-	if err := writeRecord(&w, Record[[]byte]{LSN: 1}, BytesCodec{}, 128); err != nil {
+	if err := writeRecord(&w, Record[[]byte]{LSN: 1}, BytesCodec{}); err != nil {
 		t.Fatal(err)
 	}
 	reply, err := input(t, NewFollower(s, BytesCodec{}, FollowerConfig{}), w.Bytes())

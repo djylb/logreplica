@@ -18,7 +18,7 @@ func ExampleLog() {
 	if err := log.Append(logreplica.Record[[]byte]{LSN: 1, Rows: [][]byte{[]byte("blue")}}); err != nil {
 		panic(err)
 	}
-	cursor, err := log.Subscribe(0)
+	cursor, err := log.Subscribe(logreplica.Position{})
 	if err != nil {
 		panic(err)
 	}
@@ -81,10 +81,10 @@ func Example() {
 	finished := make(chan error, 1)
 	served := make(chan error, 1)
 	go func() {
-		_, err := follower.Run(ctx, func(ctx context.Context, from uint64) (io.ReadWriteCloser, error) {
+		_, err := follower.Run(ctx, func(ctx context.Context, after *logreplica.Position) (io.ReadWriteCloser, error) {
 			a, b := net.Pipe()
 			go func() {
-				served <- source.Serve(ctx, "backup", logreplica.Subscription{ReadWriteCloser: a, From: from, Ready: func() error { close(ready); return nil }})
+				served <- source.Serve(ctx, "backup", logreplica.Subscription{ReadWriteCloser: a, After: after, Ready: func() error { close(ready); return nil }})
 			}()
 			return b, nil
 		})

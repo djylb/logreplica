@@ -13,11 +13,13 @@ import (
 	"github.com/djylb/timeshim"
 )
 
-// Subscription is an authenticated stream and its negotiated start LSN (zero
-// requests an image). Close must interrupt concurrent reads and writes.
+// Subscription is an authenticated stream and its negotiated durable position.
+// Close must interrupt concurrent reads and writes.
 type Subscription struct {
 	io.ReadWriteCloser
-	From uint64
+	// After requests commits strictly after this position, including LSN zero.
+	// Nil requests an image. Keep the position immutable during Serve.
+	After *Position
 	// Ready optionally acknowledges admission before the transfer starts.
 	Ready func() error
 	// Check optionally rechecks write permission before each write and on
@@ -35,7 +37,8 @@ type Subscription struct {
 type SourceConfig[P comparable] struct {
 	// Clock drives timers and timestamps; nil selects the system clock.
 	Clock timeshim.Clock
-	// Schema is announced with every snapshot and record.
+	// Schema is announced with every snapshot and record. Replaying a
+	// record of another schema requires a fresh image.
 	Schema uint64
 	// Heartbeat is the interval between heartbeats (default 5 s).
 	Heartbeat time.Duration
@@ -182,6 +185,7 @@ type sendTimes struct {
 func (s *sendTimes) sent(lsn uint64, now time.Time) {
 	s.last = lsn
 	if n := len(s.marks); n > 0 && now.Sub(s.marks[n-1].at) < time.Second {
+		s.marks[n-1].lsn = lsn
 		return
 	}
 	s.marks = append(s.marks, sendMark{lsn, now})
@@ -191,7 +195,7 @@ func (s *sendTimes) acked(lsn uint64) {
 		s.marks = nil
 		return
 	}
-	for len(s.marks) > 1 && s.marks[1].lsn <= lsn+1 {
+	for len(s.marks) > 1 && s.marks[0].lsn <= lsn {
 		s.marks = s.marks[1:]
 	}
 }
@@ -271,7 +275,7 @@ func (src *Source[P, T]) Serve(ctx context.Context, peer P, stream Subscription)
 	var wg sync.WaitGroup
 	defer func() { cancel(nil); closeStream(); wg.Wait() }()
 	w := checkedWriter{stream, check, timer}
-	cur, sent := src.resume(stream.From, sub)
+	cur, sent := src.resume(stream.After, sub)
 	wg.Go(func() { cancel(src.receive(stream, peer, sub)) })
 	err := src.transfer(ctx, w, peer, sub, cur, sent)
 	if cause := context.Cause(ctx); cause != nil {
@@ -293,19 +297,19 @@ func (src *Source[P, T]) detach(peer P, sub *subscription) {
 		delete(src.subs, peer)
 	}
 }
-func (src *Source[P, T]) resume(from uint64, sub *subscription) (*Cursor[T], uint64) {
+func (src *Source[P, T]) resume(after *Position, sub *subscription) (*Cursor[T], uint64) {
 	var cur *Cursor[T]
 	var sent uint64
-	if from > 0 {
-		cur, _ = src.log.Subscribe(from - 1)
+	if after != nil {
+		cur, _ = src.log.Subscribe(*after)
 		if cur != nil {
-			sent = from - 1
+			sent = after.LSN
 		}
 	}
 	sub.mu.Lock()
 	sub.acked = sent
 	sub.sent.last = sent
-	if from > 0 && cur != nil {
+	if cur != nil {
 		sub.lastAck = src.c.Clock.Now()
 	}
 	sub.mu.Unlock()
@@ -408,13 +412,14 @@ func (src *Source[P, T]) transfer(ctx context.Context, w io.Writer, peer P, sub 
 			if err != nil {
 				return err
 			}
-			sub.mu.Lock()
-			sub.sent.sent(rec.LSN, src.c.Clock.Now())
-			sub.mu.Unlock()
-			err = writeRecord(w, rec, src.log.codec, src.c.MaxRecordBytes)
-			if errors.Is(err, ErrTooLarge) {
+			err = checkRecord(rec, src.c.Schema, src.log.codec, src.c.MaxRecordBytes)
+			if errors.Is(err, ErrTooLarge) || errors.Is(err, ErrSchema) {
 				cur, sent, err = src.snapshot(ctx, w, sub)
-			} else {
+			} else if err == nil {
+				sub.mu.Lock()
+				sub.sent.sent(rec.LSN, src.c.Clock.Now())
+				sub.mu.Unlock()
+				err = writeRecord(w, rec, src.log.codec)
 				sent = rec.LSN
 			}
 			if err != nil {
@@ -467,13 +472,13 @@ func (src *Source[P, T]) receive(st io.Reader, peer P, s *subscription) error {
 			s.lastAck = src.c.Clock.Now()
 			s.mu.Unlock()
 			src.checkLag(peer, s)
-		case resultFrame:
+		case resultFrame, abortResultFrame:
 			res, err := ParseResult(b)
 			if err != nil {
 				return err
 			}
 			s.mu.Lock()
-			if c := s.pending; c != nil && s.armed && c.h.Token == res.Token {
+			if c := s.pending; c != nil && s.armed && c.abort == (k == abortResultFrame) && c.h.Token == res.Token {
 				select {
 				case c.result <- res:
 				default:
