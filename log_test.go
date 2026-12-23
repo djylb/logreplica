@@ -130,3 +130,45 @@ func TestBytesCodec(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestLogSkip(t *testing.T) {
+	l := NewLog(BytesCodec{}, LogConfig{Last: 7, Epoch: 1})
+	behind, err := l.Subscribe(l.Position())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(Record[[]byte]{LSN: 8, Epoch: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if p := l.Position(); p != (Position{8, 2}) {
+		t.Fatal(p)
+	}
+	for _, p := range []Position{{8, 2}, {9, 1}} {
+		if err := l.Skip(p); !errors.Is(err, ErrOrder) {
+			t.Fatal(p, err)
+		}
+	}
+	if err := l.Skip(Position{10, 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := behind.Next(t.Context()); !errors.Is(err, ErrHistory) {
+		t.Fatal(err)
+	}
+	if p := l.Position(); p != (Position{10, 2}) {
+		t.Fatal(p)
+	}
+	at, err := l.Subscribe(Position{10, 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Append(Record[[]byte]{LSN: 11, Epoch: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := at.Next(t.Context()); err != nil || rec.LSN != 11 {
+		t.Fatal(rec, err)
+	}
+	l.Close()
+	if err := l.Skip(Position{12, 2}); !errors.Is(err, ErrClosed) {
+		t.Fatal(err)
+	}
+}

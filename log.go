@@ -149,12 +149,7 @@ func (l *Log[T]) Append(rec Record[T]) error {
 	}
 	l.last = rec.LSN
 	if size > l.limit {
-		l.baseEpoch = rec.Epoch
-		l.entries = nil
-		l.bytes = 0
-		for p := range l.pins {
-			p.broken = true
-		}
+		l.forget(Position{rec.LSN, rec.Epoch})
 	} else {
 		l.makeRoom(size)
 		l.entries = append(l.entries, entry[T]{rec, size})
@@ -175,15 +170,35 @@ func (l *Log[T]) Reset(pos Position) error {
 	if pos.Epoch <= l.epochAt(uint64(len(l.entries))) {
 		return ErrOrder
 	}
-	l.entries = nil
-	l.bytes = 0
-	l.last, l.baseEpoch = pos.LSN, pos.Epoch
+	l.forget(pos)
 	l.generation++
+	l.wake()
+	return nil
+}
+
+// Skip advances the log past commits of the same lineage that it was not
+// given. Lagging cursors must start from a fresh snapshot.
+func (l *Log[T]) Skip(pos Position) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return ErrClosed
+	}
+	if pos.LSN <= l.last || pos.Epoch < l.epochAt(uint64(len(l.entries))) {
+		return ErrOrder
+	}
+	l.forget(pos)
+	l.wake()
+	return nil
+}
+
+// forget drops the retained suffix with l.mu held; the log ends at pos.
+func (l *Log[T]) forget(pos Position) {
+	l.entries, l.bytes = nil, 0
+	l.last, l.baseEpoch = pos.LSN, pos.Epoch
 	for p := range l.pins {
 		p.broken = true
 	}
-	l.wake()
-	return nil
 }
 
 // Close wakes subscribers and permanently stops new operations.
@@ -196,6 +211,13 @@ func (l *Log[T]) Close() {
 		l.bytes = 0
 		l.wake()
 	}
+}
+
+// Position returns the newest published position.
+func (l *Log[T]) Position() Position {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return Position{l.last, l.epochAt(uint64(len(l.entries)))}
 }
 
 // Last returns the newest published LSN.
