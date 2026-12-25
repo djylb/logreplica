@@ -137,21 +137,21 @@ func TestLogSkip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Append(Record[[]byte]{LSN: 8, Epoch: 2}); err != nil {
+	if err = l.Append(Record[[]byte]{LSN: 8, Epoch: 2}); err != nil {
 		t.Fatal(err)
 	}
 	if p := l.Position(); p != (Position{8, 2}) {
 		t.Fatal(p)
 	}
 	for _, p := range []Position{{8, 2}, {9, 1}} {
-		if err := l.Skip(p); !errors.Is(err, ErrOrder) {
+		if err = l.Skip(p); !errors.Is(err, ErrOrder) {
 			t.Fatal(p, err)
 		}
 	}
-	if err := l.Skip(Position{10, 2}); err != nil {
+	if err = l.Skip(Position{10, 2}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := behind.Next(t.Context()); !errors.Is(err, ErrHistory) {
+	if _, err = behind.Next(t.Context()); !errors.Is(err, ErrHistory) {
 		t.Fatal(err)
 	}
 	if p := l.Position(); p != (Position{10, 2}) {
@@ -161,14 +161,14 @@ func TestLogSkip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Append(Record[[]byte]{LSN: 11, Epoch: 2}); err != nil {
+	if err = l.Append(Record[[]byte]{LSN: 11, Epoch: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if rec, err := at.Next(t.Context()); err != nil || rec.LSN != 11 {
-		t.Fatal(rec, err)
+	if rec, errNext := at.Next(t.Context()); errNext != nil || rec.LSN != 11 {
+		t.Fatal(rec, errNext)
 	}
 	l.Close()
-	if err := l.Skip(Position{12, 2}); !errors.Is(err, ErrClosed) {
+	if err = l.Skip(Position{12, 2}); !errors.Is(err, ErrClosed) {
 		t.Fatal(err)
 	}
 }
