@@ -18,8 +18,10 @@ import (
 
 // Sink owns durable data and its cursor. Restore must call verify with the
 // decoded image position before committing; a read or validation error rolls
-// back the entire image. Apply must check the predecessor inside its transaction
-// and commit the records and final position together.
+// back the entire image. verify also checks the length and the SHA-256 checksum
+// of what was read. Restore itself must refuse an image of another dataset.
+// Apply must check the predecessor inside its transaction and commit the records
+// and final position together.
 type Sink[T any] interface {
 	Position() Position
 	Restore(ctx context.Context, image io.Reader, verify func(Position) error) error
@@ -201,6 +203,7 @@ func (f *Follower[T]) observe(err error) {
 
 // Run resumes from durable storage after each disconnect. It returns a committed
 // promotion epoch even if writing its result failed. Concurrent runs return ErrBusy.
+// The host must not run a promoted store as a follower again.
 func (f *Follower[T]) Run(ctx context.Context, open Open) (uint64, error) {
 	if !f.running.CompareAndSwap(false, true) {
 		return 0, ErrBusy

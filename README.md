@@ -1,69 +1,96 @@
 # logreplica
 
-Replicate a transactional service over an ordered, full-duplex stream. A source publishes committed row after-images into a bounded in-memory log. A follower starts from a consistent snapshot, applies complete transactions in order, and reconnects using its durable cursor. The transport and storage engine are application supplied.
+**Keep a hot standby of a service that has its own store: copy a snapshot, then
+follow every commit, and hand over without losing one.**
 
-## Minimal example
+Suppose your service keeps its state in an embedded database or in memory and
+runs as one process. If that machine is gone, so is the service. With this
+library, a second process holds the same data and can take over.
 
-Once a transaction has committed, publish its immutable rows and cursor.
+Use it when
 
-```go
-log := logreplica.NewLog(logreplica.BytesCodec{}, logreplica.LogConfig{})
-defer log.Close()
+- the state lives in a store that cannot replicate itself;
+- the standby must continue where it stopped after a short outage, instead of
+  copying everything again;
+- you want to move the service to another machine with a planned switch.
 
-err := log.Append(logreplica.Record[[]byte]{
-    LSN: 1, Rows: [][]byte{[]byte("blue")},
-})
-if err != nil {
-    return err
-}
-cursor, err := log.Subscribe(logreplica.Position{})
-if err != nil {
-    return err
-}
-record, err := cursor.Next(ctx)
-if err != nil {
-    return err
-}
-fmt.Println(record.LSN, string(record.Rows[0])) // 1 blue
+It is not a consensus system. There is one writer, and it does not decide by
+itself that the primary is dead: that and keeping the old primary from writing
+are up to you. If your database has replication built in, use that.
+
+Compared with copying the database file now and then:
+
+- **Whole transactions, in order.** Each one is applied together with its
+  position, so a crash of the standby leaves no gap and no half commit.
+- **Snapshot and log fit together.** Commits made during the snapshot are kept
+  and sent after it. A checksum covers the image.
+- **Bounded memory.** The primary keeps the last 64 MiB of commits. A standby
+  that fell further behind gets a new snapshot by itself.
+- **A switch with a definite answer.** The standby is promoted only when it has
+  the exact last commit.
+- **Your transport and your storage.** Any ordered two-way stream will do, for
+  example TLS over TCP.
+
+```sh
+go get github.com/djylb/logreplica
 ```
 
-For replication, connect the same log to an exporter and the replica to a transactional sink. The runnable [counter example](example_test.go) includes both storage methods, an in-memory transport, snapshot-to-log transfer, and a promotion barrier.
+Requires Go 1.27.
+
+## Example
+
+You supply three things: `export` writes a snapshot of the store, `sink` stores
+what arrives, and `open` connects to the primary and tells it the position the
+standby has.
 
 ```go
-source := logreplica.NewSource(log, export, logreplica.SourceConfig[string]{})
-// On admission of an authenticated connection, on the source:
-err := source.Serve(ctx, peer, logreplica.Subscription{
-    ReadWriteCloser: conn, After: requestedPosition,
-})
+type primary struct {
+	log    *logreplica.Log[[]byte]
+	source *logreplica.Source[string, []byte]
+}
 
-// On the other service:
-follower := logreplica.NewFollower(sink, logreplica.BytesCodec{}, logreplica.FollowerConfig{})
-epoch, err := follower.Run(ctx, open)
+// newPrimary starts at the last position in the database.
+func newPrimary(last logreplica.Position, export logreplica.Export) *primary {
+	log := logreplica.NewLog(logreplica.BytesCodec{}, logreplica.LogConfig{Last: last.LSN, Epoch: last.Epoch})
+	return &primary{log, logreplica.NewSource(log, export, logreplica.SourceConfig[string]{})}
+}
+
+// committed publishes the changed rows of a transaction right after its commit.
+func (p *primary) committed(pos logreplica.Position, rows [][]byte) error {
+	return p.log.Append(logreplica.Record[[]byte]{LSN: pos.LSN, Epoch: pos.Epoch, Rows: rows})
+}
+
+// serve feeds one standby until its connection ends.
+func (p *primary) serve(ctx context.Context, name string, conn io.ReadWriteCloser, after *logreplica.Position) error {
+	return p.source.Serve(ctx, name, logreplica.Subscription{ReadWriteCloser: conn, After: after})
+}
+
+// standby keeps sink up to date and connects again after every failure.
+func standby(ctx context.Context, sink logreplica.Sink[[]byte], open logreplica.Open) error {
+	follower := logreplica.NewFollower(sink, logreplica.BytesCodec{}, logreplica.FollowerConfig{})
+	_, err := follower.Run(ctx, open)
+	return err
+}
 ```
 
-## Storage and transport contracts
+An LSN is the number of a commit, counted without gaps. The
+[runnable example](example_test.go) has a small store with `export` and `sink`,
+and a handover.
 
-- **Commit log.** Restore both the durable LSN and its epoch in `LogConfig.Last` and `LogConfig.Epoch` on every restart. Zero is a valid initial epoch. Publish the next consecutive LSN after each commit. Published rows, including nested byte slices, are immutable. A cursor reads strictly *after* the position passed to `Subscribe`. The default budget is 64 MiB of encoded rows and per-transaction overhead. Oversized commits advance the cursor and evict history. Use `log.Reset(logreplica.Position{LSN: last, Epoch: epoch})` on a change of lineage and check its error. A reset requires a strictly greater epoch. Use `Append` for a continuous history with a nondecreasing epoch. Use `Skip` when commits of the same lineage cannot be appended; lagging followers then receive a snapshot. `Position` returns the newest published position. Use `Close` on shutdown.
-- **Snapshot.** `Export` writes bytes and obtains their LSN and epoch within one consistent read transaction. `Log.Snapshot` pins the intervening commits up to twice the byte budget. A broken pin or a mismatch between the image epoch and the log at its LSN invalidates the transfer. The source sends a streaming SHA-256 checksum, byte count, LSN and epoch. The sink decodes into a private write transaction, calls `verify(decodedPosition)`, and commits only on success. On any error, roll back. Verification checks the trailer and reconciles the position embedded in the image. The application also checks its dataset identity before commit.
-- **Replay.** Supply a self-delimiting row codec or use `BytesCodec`. Each batch contains whole, consecutive transactions. In `Apply`, check the predecessor against storage, then commit all row changes and the new position atomically. `Position` reads that durable position on every connection attempt. An interrupted fragment is discarded. A transaction that exceeds the transfer limit falls back to a snapshot. A single row too large for a frame and historical records with a different schema take the same path. Set Record.Schema to the schema used when encoding that record.
-- **Connection.** `Open(ctx, after *Position)` conveys the entire durable position unchanged to `Subscription.After` in the application handshake. A nil pointer requests an image. A position requests commits strictly after its LSN. Direct subscribers can use an explicit zero LSN for a known empty history. The built-in follower requests an image for LSN zero because the store may be uninitialized. The source checks the epoch at the requested LSN, allowing continuous replay across later epoch changes. Missing history or a mismatched predecessor epoch forces a snapshot. An interrupted image requested after an oversized record is retried until restore succeeds. Return `ErrSchema` when negotiation finds incompatible row encodings. `Subscription.Ready` and `OnReject` can complete a request/reply handshake. `Check` is optional and can run concurrently with an application-triggered `Recheck`. Closing the stream must unblock reads and writes. Callbacks must honor cancellation.
-- **Progress.** `Source.Status` reports confirmed LSN, last ACK time, and the age of the earliest unacknowledged transmission (one-second resolution). `OnLag` reports threshold crossings. `Follower.Status` reports durable progress and the last heartbeat. `OnStatus` receives heartbeat, retry and stop notifications. Each peer has one active source stream. Replacement joins the old stream before admitting the next.
-- **Handover.** Fence writes in the source application and capture the final committed LSN. Call `Handover` with that barrier, a unique attempt token, target epoch and a `Timeout` of at least one millisecond. By default the follower flushes transactions, claims the token, then checks the barrier before calling `Promote` on a fresh HANDOVER. ABORT claims the token and answers `OutcomeCancelled` on any successful claim call, including repeated use. The default remembers claims in memory. A custom `ClaimToken` can persist first use. A claim error ends the stream. The result carries a fixed `Outcome`. Its `Err` method maps refusals to `ErrRejected`, `ErrBehind`, `ErrFailed` or `ErrCancelled` for `errors.Is`.
-- **Durable handover decisions.** Set `FollowerConfig.DecideHandover` to resolve HANDOVER and ABORT in application storage. Use the token and application identity to look up the original attempt. ABORT carries only the token. Its reply uses frame kind 18, distinct from the HANDOVER reply (17), so a delayed HANDOVER reply cannot answer ABORT. Check the stored facts before making a new decision, so a repeated HANDOVER or a late ABORT can return the original committed epoch. For a new HANDOVER, check the durable position against the barrier and persist the role change and decision atomically. For ABORT, return cancellation only once the attempt is durably void. Return an error if storage leaves the decision uncertain. The source must keep its fence while the outcome is unknown. On a committed result, `Run` stops and returns the epoch even if writing the reply fails. The host owns fencing and prevents a promoted service from reopening as a follower.
+## Good to know
 
-## Configuration
+- Store the position in the same transaction as the data, on both sides.
+- Send rows as they are after the commit, not the statements that made them, and
+  do not change them once published.
+- The epoch counts changes of the primary. Raise it with every promotion, so
+  that a standby notices a different history.
+- Before a handover, stop writes and pass the last LSN. If the connection breaks
+  meanwhile, the outcome is unknown: keep writes stopped until you know it.
+- The stream is neither encrypted nor authenticated by the library.
 
-| Setting | Default |
-| --- | --- |
-| Row schema identifier | 0 |
-| Maximum frame length including kind | 1 MiB |
-| Snapshot chunk | 256 KiB |
-| Encoded transaction limit | 64 MiB |
-| Maximum replay batch | 100 transactions |
-| Heartbeat / lag threshold | 5 s / 30 s |
-| Write timeout | 30 s |
-| Record ACK interval | 200 ms, with immediate snapshot and heartbeat ACKs |
-| Reconnect delay | 1 s, doubling to 1 min, with ±20% jitter |
-| Incompatible schema retry | 5 min |
+See the [API reference](https://pkg.go.dev/github.com/djylb/logreplica) for the
+rest.
 
-The frame format is portable across operating systems and machine byte orders. Source and follower configs accept an injected clock. The follower accepts a jitter function for retry delays. Handover outcome codes are fixed by the protocol; map them to host reasons in the application. Methods returning sentinel errors support `errors.Is`; invalid arguments return `ErrInvalid`. The process restart test exercises a persisted replica over ordinary pipes.
+## License
+
+[Apache-2.0](LICENSE)

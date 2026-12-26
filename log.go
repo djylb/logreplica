@@ -77,7 +77,8 @@ type pin struct {
 
 // LogConfig configures a Log.
 type LogConfig struct {
-	// Last is the newest durable LSN; the first Append must be Last+1.
+	// Last is the newest durable LSN; the first Append must be Last+1. Set
+	// Last and Epoch from storage on every start.
 	Last uint64
 	// Epoch is the epoch at Last. Use a distinct epoch for each lineage.
 	Epoch uint64

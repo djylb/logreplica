@@ -65,6 +65,77 @@ func (c *counter) Apply(_ context.Context, recs []logreplica.Record[[]byte]) err
 	return nil
 }
 
+type primary struct {
+	log    *logreplica.Log[[]byte]
+	source *logreplica.Source[string, []byte]
+}
+
+// newPrimary starts at the last position in the database.
+func newPrimary(last logreplica.Position, export logreplica.Export) *primary {
+	log := logreplica.NewLog(logreplica.BytesCodec{}, logreplica.LogConfig{Last: last.LSN, Epoch: last.Epoch})
+	return &primary{log, logreplica.NewSource(log, export, logreplica.SourceConfig[string]{})}
+}
+
+// committed publishes the changed rows of a transaction right after its commit.
+func (p *primary) committed(pos logreplica.Position, rows [][]byte) error {
+	return p.log.Append(logreplica.Record[[]byte]{LSN: pos.LSN, Epoch: pos.Epoch, Rows: rows})
+}
+
+// serve feeds one standby until its connection ends.
+func (p *primary) serve(ctx context.Context, name string, conn io.ReadWriteCloser, after *logreplica.Position) error {
+	return p.source.Serve(ctx, name, logreplica.Subscription{ReadWriteCloser: conn, After: after})
+}
+
+// standby keeps sink up to date and connects again after every failure.
+func standby(ctx context.Context, sink logreplica.Sink[[]byte], open logreplica.Open) error {
+	follower := logreplica.NewFollower(sink, logreplica.BytesCodec{}, logreplica.FollowerConfig{})
+	_, err := follower.Run(ctx, open)
+	return err
+}
+
+// until calls stop once the counter holds the commit lsn.
+type until struct {
+	*counter
+	stop func()
+	lsn  uint64
+}
+
+func (u until) Apply(ctx context.Context, recs []logreplica.Record[[]byte]) error {
+	err := u.counter.Apply(ctx, recs)
+	if u.counter.lsn == u.lsn {
+		u.stop()
+	}
+	return err
+}
+
+func ExampleSource() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	p := newPrimary(logreplica.Position{LSN: 1}, func(_ context.Context, w io.Writer) (logreplica.Position, error) {
+		return logreplica.Position{LSN: 1}, binary.Write(w, binary.BigEndian, [2]uint64{1, 40})
+	})
+	defer p.log.Close()
+
+	replica := new(counter)
+	served := make(chan error, 1)
+	open := func(ctx context.Context, after *logreplica.Position) (io.ReadWriteCloser, error) {
+		a, b := net.Pipe()
+		go func() {
+			err := p.committed(logreplica.Position{LSN: 2}, [][]byte{{2}})
+			served <- errors.Join(err, p.serve(ctx, "standby", a, after))
+		}()
+		return b, nil
+	}
+	if err := standby(ctx, until{replica, cancel, 2}, open); !errors.Is(err, context.Canceled) {
+		panic(err)
+	}
+	if err := <-served; errors.Is(err, logreplica.ErrOrder) { // refused by the log
+		panic(err)
+	}
+	fmt.Printf("replicated %d at LSN %d\n", replica.value, replica.lsn)
+	// Output: replicated 42 at LSN 2
+}
+
 func Example() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

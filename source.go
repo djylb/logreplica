@@ -142,7 +142,8 @@ func (src *Source[P, T]) Recheck() {
 	}
 }
 
-// PeerStatus is the last confirmed cursor and age of the oldest outstanding write.
+// PeerStatus is the last confirmed cursor and age of the oldest outstanding write,
+// to about a second.
 type PeerStatus[P comparable] struct {
 	Peer    P
 	Acked   uint64
@@ -490,6 +491,9 @@ func (src *Source[P, T]) receive(st io.Reader, peer P, s *subscription) error {
 }
 
 // Handover waits until the barrier was sent and returns the matching outcome.
+// Stop writes in the application before reading the LSN for h. After an error the
+// peer may have been promoted: keep writes stopped until AbortHandover or the
+// peer's own storage tells the outcome.
 func (src *Source[P, T]) Handover(ctx context.Context, peer P, h Handover) (Result, error) {
 	if h.Timeout < time.Millisecond {
 		return Result{}, ErrInvalid
